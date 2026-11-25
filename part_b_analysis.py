@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
@@ -78,6 +79,51 @@ API_TIMEOUT_SECONDS = 180
 API_MAX_TRIES = 7
 API_PARALLEL_TABLES = 3            # at most three requests are open at the same time
 API_USER_AGENT = "rdw-open-data-coursework/1.0"
+
+OUTPUT_TABLES_DIR = PROJECT_DIR / "outputs" / "tables"
+OUTPUT_FIGURES_DIR = PROJECT_DIR / "outputs" / "figures"
+
+# Join settings (Section 1b).
+# RDW's archive is complete from this report date. Older rows are remnants and get a flag.
+ARCHIVE_COMPLETE_FROM = "2023-11-27"
+# A report within this many days after a rejection of the same car counts as a re-test,
+# not as a new periodic inspection. The gap table written by the join shows why.
+RETEST_WINDOW_DAYS = 60
+JOIN_CHUNKS = 48              # the wide join runs in plate ranges so it never fills memory
+DUCKDB_MEMORY_LIMIT = "5GB"
+DUCKDB_THREADS = 4
+
+# Leakage rules. The vehicle table shows every car as it is TODAY, not as it was on the
+# inspection date. Fields that an inspection sets, or that can change afterwards, would
+# give the model information it could not have had when the car was booked in. They are
+# left out of the joined table (they stay in data/raw). The reason is given per field.
+VEHICLE_FIELDS_NOT_CARRIED = {
+    "vervaldatum_apk": "outcome: the current APK expiry date is set by this and later inspections",
+    "vervaldatum_apk_dt": "outcome: same field as a date",
+    "datum_tenaamstelling": "today's snapshot: registration date of the current owner, changes when the car is sold",
+    "datum_tenaamstelling_dt": "today's snapshot: same field as a date",
+    "export_indicator": "today's snapshot: set when a car is exported, which happens after the inspection",
+    "jaar_laatste_registratie_tellerstand": "updated at each inspection: year of the last odometer registration",
+    "tellerstandoordeel": "updated at each inspection: current odometer judgement",
+    "code_toelichting_tellerstandoordeel": "updated at each inspection: explanation of the odometer judgement",
+    "wam_verzekerd": "today's snapshot: current insurance status",
+    "tenaamstellen_mogelijk": "today's snapshot: whether the car can be transferred now",
+    "openstaande_terugroepactie_indicator": "today's snapshot: recall open today, not on the inspection date",
+    "wacht_op_keuren": "today's snapshot, and withheld by RDW in the open data",
+    "taxi_indicator": "today's snapshot: current taxi registration",
+    "registratie_datum_goedkeuring_afschrijvingsmoment_bpm": "can be updated after registration, mostly empty",
+    "registratie_datum_goedkeuring_afschrijvingsmoment_bpm_dt": "same field as a date",
+    "vervaldatum_tachograaf": "outcome of a tachograph inspection, empty for passenger cars",
+    "vervaldatum_tachograaf_dt": "same field as a date",
+    "datum_eerste_toelating_dt": "duplicate of datum_eerste_toelating",
+    "datum_eerste_tenaamstelling_in_nederland_dt": "duplicate of datum_eerste_tenaamstelling_in_nederland",
+    "voertuigsoort": "constant: only passenger cars are pulled",
+    "api_gekentekende_voertuigen_assen": "web link, no information",
+    "api_gekentekende_voertuigen_brandstof": "web link, no information",
+    "api_gekentekende_voertuigen_carrosserie": "web link, no information",
+    "api_gekentekende_voertuigen_carrosserie_specifiek": "web link, no information",
+    "api_gekentekende_voertuigen_voertuigklasse": "web link, no information",
+}
 
 
 # =============================================================================
@@ -501,8 +547,269 @@ def pull_raw_layer(raw_dir=RAW_DIR, smoke_test=False):
     return manifest
 
 
-# 1b. Join inspections to defects (target), vehicles and fuel. Written in Phase 1
-# after the raw pull has been checked.
+# 1b. Join. One row per APK light inspection report of a passenger car, with the
+# defect counts of that report (the target), the car's fixed characteristics and its
+# fuel data. DuckDB does the work on disk, so the full tables never sit in memory.
+
+
+def sql_path(path):
+    return "'" + str(path).replace("'", "''") + "'"
+
+
+def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_DIR):
+    started = time.time()
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = processed_dir / "_join_work"  # scratch space for DuckDB, removed at the end
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir()
+    con = duckdb.connect(str(work_dir / "work.duckdb"))
+    con.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
+    con.execute(f"SET threads = {DUCKDB_THREADS}")
+    con.execute(f"SET temp_directory = {sql_path(work_dir / 'tmp')}")
+
+    def raw(table):
+        return f"read_parquet({sql_path(raw_dir / table / '*.parquet')})"
+
+    def fields_of(table):
+        return [row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {raw(table)}").fetchall()]
+
+    def one(sql):
+        return con.execute(sql).fetchall()[0][0]
+
+    # --- Vehicles: one row per plate is required, otherwise the join would multiply rows.
+    vehicle_fields = fields_of("vehicles")
+    unknown = set(VEHICLE_FIELDS_NOT_CARRIED) - set(vehicle_fields)
+    if unknown:
+        raise RuntimeError(f"VEHICLE_FIELDS_NOT_CARRIED names fields that do not exist: {sorted(unknown)}")
+    vehicle_rows, vehicle_plates = con.execute(
+        f"SELECT count(*), count(DISTINCT kenteken) FROM {raw('vehicles')}").fetchall()[0]
+    if vehicle_rows != vehicle_plates:
+        raise RuntimeError(f"vehicles: {vehicle_rows:,} rows but {vehicle_plates:,} plates, expected one row per plate")
+    carried_vehicle_fields = [f for f in vehicle_fields if f not in VEHICLE_FIELDS_NOT_CARRIED and f != "kenteken"]
+    con.execute(f"CREATE TABLE car_plates AS SELECT kenteken FROM {raw('vehicles')}")
+    log(f"join: {vehicle_plates:,} passenger cars, {len(carried_vehicle_fields)} vehicle fields carried, "
+        f"{len(VEHICLE_FIELDS_NOT_CARRIED)} left out")
+
+    # --- Fuel: a car can have up to three fuel rows (hybrids, LPG). They are folded into
+    # one row per car, so the join cannot multiply inspections. Each fuel field takes the
+    # value of the car's first fuel row that has one, and fuel_types lists all fuels of
+    # the car in alphabetical order, for example 'Benzine+Elektriciteit'.
+    fuel_fields = [f for f in fields_of("fuel") if f not in ("kenteken", "brandstof_volgnummer")]
+    clash = set(fuel_fields) & set(carried_vehicle_fields)
+    if clash:
+        raise RuntimeError(f"fuel and vehicle tables share field names: {sorted(clash)}")
+    fuel_picks = ",\n".join(
+        f"arg_min({f}, CAST(brandstof_volgnummer AS INTEGER)) FILTER (WHERE {f} IS NOT NULL) AS {f}"
+        for f in fuel_fields)
+    con.execute(f"""
+        CREATE TABLE fuel_per_car AS
+        SELECT kenteken,
+               count(*) AS fuel_rows,
+               string_agg(brandstof_omschrijving, '+' ORDER BY brandstof_omschrijving) AS fuel_types,
+               {fuel_picks}
+        FROM {raw('fuel')}
+        WHERE kenteken IN (SELECT kenteken FROM car_plates)
+        GROUP BY kenteken
+        ORDER BY kenteken""")
+    log(f"join: fuel folded to {one('SELECT count(*) FROM fuel_per_car'):,} cars, {(time.time() - started) / 60:.1f} min")
+
+    # --- Defects: counted per inspection report and per code family. The families follow
+    # the code itself: AC = advisory (wear close to the limit), RA = repair advice
+    # (warning lights, leaks), OP = remark (not a defect). Every other code is a reject
+    # point, which must be repaired before the car can pass.
+    con.execute(f"""
+        CREATE TABLE defect_counts AS
+        SELECT kenteken,
+               meld_datum_door_keuringsinstantie AS report_date_text,
+               lpad(meld_tijd_door_keuringsinstantie, 4, '0') AS report_time,
+               count(*) AS defect_rows,
+               sum(items)::INTEGER AS defect_items,
+               count(*) FILTER (WHERE family = 'reject') AS reject_codes,
+               coalesce(sum(items) FILTER (WHERE family = 'reject'), 0)::INTEGER AS reject_items,
+               count(*) FILTER (WHERE family = 'reject' AND gebrek_identificatie <> '210') AS reject_codes_excl_210,
+               count(*) FILTER (WHERE family = 'repair_advice') AS repair_advice_codes,
+               count(*) FILTER (WHERE family = 'advisory') AS advisory_codes,
+               count(*) FILTER (WHERE family = 'remark') AS remark_codes
+        FROM (SELECT *,
+                     CAST(aantal_gebreken_geconstateerd AS INTEGER) AS items,
+                     CASE WHEN gebrek_identificatie LIKE 'AC%' THEN 'advisory'
+                          WHEN gebrek_identificatie LIKE 'RA%' THEN 'repair_advice'
+                          WHEN gebrek_identificatie LIKE 'OP%' THEN 'remark'
+                          ELSE 'reject' END AS family
+              FROM {raw('defects')})
+        GROUP BY ALL""")
+
+    # --- Inspections of passenger cars, with the defect counts, the target variants and
+    # the position of each report in the car's own history. Nothing is deleted here:
+    # doubtful rows get a flag, and the modelling stage decides what to keep.
+    # The report time is padded to four digits on both tables ('949' -> '0949'),
+    # because the join only matches when both sides are written the same way.
+    con.execute(f"""
+        CREATE TABLE inspection_rows AS
+        WITH reports AS (
+            SELECT i.kenteken,
+                   strptime(i.meld_datum_door_keuringsinstantie, '%Y%m%d')::DATE AS report_date,
+                   lpad(i.meld_tijd_door_keuringsinstantie, 4, '0') AS report_time,
+                   coalesce(i.vervaldatum_keuring = '0', FALSE) AS is_rejected,
+                   try_strptime(nullif(i.vervaldatum_keuring, '0'), '%Y%m%d')::DATE AS apk_valid_until,
+                   coalesce(d.defect_rows, 0) AS defect_rows,
+                   coalesce(d.defect_items, 0) AS defect_items,
+                   coalesce(d.reject_codes, 0) AS reject_codes,
+                   coalesce(d.reject_items, 0) AS reject_items,
+                   coalesce(d.reject_codes_excl_210, 0) AS reject_codes_excl_210,
+                   coalesce(d.repair_advice_codes, 0) AS repair_advice_codes,
+                   coalesce(d.advisory_codes, 0) AS advisory_codes,
+                   coalesce(d.remark_codes, 0) AS remark_codes
+            FROM {raw('inspections')} i
+            LEFT JOIN defect_counts d
+                   ON d.kenteken = i.kenteken
+                  AND d.report_date_text = i.meld_datum_door_keuringsinstantie
+                  AND d.report_time = lpad(i.meld_tijd_door_keuringsinstantie, 4, '0')
+            WHERE i.kenteken IN (SELECT kenteken FROM car_plates)
+        ), sequenced AS (
+            SELECT *,
+                   (defect_rows > 0)::TINYINT AS has_any_record,
+                   (reject_codes + repair_advice_codes + advisory_codes > 0)::TINYINT AS has_defect_or_advice,
+                   (reject_codes + repair_advice_codes > 0)::TINYINT AS has_reject_or_repair_advice,
+                   (reject_codes > 0)::TINYINT AS has_reject_point,
+                   (reject_codes_excl_210 > 0)::TINYINT AS has_reject_point_excl_210,
+                   row_number() OVER car AS inspection_number,
+                   date_diff('day', lag(report_date) OVER car, report_date) AS days_since_previous_inspection,
+                   lag(is_rejected) OVER car AS previous_inspection_rejected,
+                   lag(reject_codes > 0) OVER car AS previous_inspection_had_reject_point,
+                   lag(repair_advice_codes + advisory_codes > 0) OVER car AS previous_inspection_had_advice,
+                   count(*) OVER (PARTITION BY kenteken, report_date, report_time) > 1 AS has_duplicate_key,
+                   row_number() OVER (PARTITION BY kenteken, report_date ORDER BY report_time) = 1 AS is_first_report_of_day,
+                   row_number() OVER (PARTITION BY kenteken, year(report_date)
+                                      ORDER BY report_date, report_time) = 1 AS is_first_report_in_calendar_year,
+                   report_date < DATE '{ARCHIVE_COMPLETE_FROM}' AS is_archive_remnant
+            FROM reports
+            WINDOW car AS (PARTITION BY kenteken ORDER BY report_date, report_time)
+        )
+        SELECT *,
+               coalesce(previous_inspection_rejected AND days_since_previous_inspection <= {RETEST_WINDOW_DAYS},
+                        FALSE) AS is_retest_after_rejection
+        FROM sequenced
+        ORDER BY kenteken, report_date, report_time""")
+    raw_reports = one(f"SELECT count(*) FROM {raw('inspections')}")
+    car_reports = one("SELECT count(*) FROM inspection_rows")
+    orphan_defect_keys = one(f"""
+        SELECT count(*) FROM defect_counts d
+        WHERE NOT EXISTS (SELECT 1 FROM {raw('inspections')} i
+                          WHERE i.kenteken = d.kenteken
+                            AND i.meld_datum_door_keuringsinstantie = d.report_date_text
+                            AND lpad(i.meld_tijd_door_keuringsinstantie, 4, '0') = d.report_time)""")
+    log(f"join: {car_reports:,} of {raw_reports:,} reports belong to a passenger car, "
+        f"{orphan_defect_keys:,} defect keys have no inspection report, {(time.time() - started) / 60:.1f} min")
+
+    # --- The wide join, written in plate order into one Parquet file. Plate order keeps
+    # the rows of one car together, which compresses the repeated car fields very well.
+    vehicle_select = ", ".join(f"v.{f}" for f in carried_vehicle_fields)
+    fuel_select = ", ".join(f"f.{f}" for f in ["fuel_rows", "fuel_types"] + fuel_fields)
+    carried_sql = ", ".join(carried_vehicle_fields)
+    upper_bounds = [row[0] for row in con.execute(f"""
+        SELECT max(kenteken) FROM (
+            SELECT kenteken, ntile({JOIN_CHUNKS}) OVER (ORDER BY kenteken) AS chunk
+            FROM (SELECT DISTINCT kenteken FROM inspection_rows))
+        GROUP BY chunk ORDER BY 1""").fetchall()]
+    out_path = processed_dir / "inspections_joined.parquet"
+    temporary = out_path.with_name(out_path.name + ".tmp")
+    writer, lower, rows_written = None, "", 0
+    for upper in upper_bounds:
+        chunk = con.sql(f"""
+            SELECT r.*,
+                   date_diff('day', try_strptime(v.datum_eerste_toelating, '%Y%m%d')::DATE, r.report_date) / 365.25
+                       AS vehicle_age_years,
+                   {vehicle_select},
+                   {fuel_select}
+            FROM inspection_rows r
+            JOIN (SELECT kenteken, {carried_sql} FROM {raw('vehicles')}
+                  WHERE kenteken > $lower AND kenteken <= $upper) v ON v.kenteken = r.kenteken
+            LEFT JOIN (SELECT * FROM fuel_per_car WHERE kenteken > $lower AND kenteken <= $upper) f
+                   ON f.kenteken = r.kenteken
+            WHERE r.kenteken > $lower AND r.kenteken <= $upper
+            ORDER BY r.kenteken, r.report_date, r.report_time""",
+            params={"lower": lower, "upper": upper}).to_arrow_table()
+        if writer is None:
+            writer = pq.ParquetWriter(temporary, chunk.schema, compression="zstd")
+        writer.write_table(chunk, row_group_size=200_000)
+        rows_written += chunk.num_rows
+        lower = upper
+    writer.close()
+    if rows_written != car_reports:
+        raise RuntimeError(f"join: wrote {rows_written:,} rows, expected {car_reports:,}")
+    os.replace(temporary, out_path)
+    log(f"join: {out_path.name} written, {rows_written:,} rows, {len(pq.read_schema(out_path).names)} columns, "
+        f"{out_path.stat().st_size / 1e9:.2f} GB, {(time.time() - started) / 60:.1f} min")
+
+    # --- Data funnel: how many rows each filter would leave. The filters are flags in
+    # the file, so the modelling stage can choose differently.
+    steps = [
+        ("APK light inspection reports in the raw layer", "raw", None),
+        ("for a passenger car in the vehicle register", "all", "TRUE"),
+        (f"in the complete archive (report date from {ARCHIVE_COMPLETE_FROM})", "all", "NOT is_archive_remnant"),
+        ("without a duplicated report key", "all", "NOT is_archive_remnant AND NOT has_duplicate_key"),
+        ("first report of the car on that day", "all",
+         "NOT is_archive_remnant AND NOT has_duplicate_key AND is_first_report_of_day"),
+        (f"not a re-test within {RETEST_WINDOW_DAYS} days after a rejection", "all",
+         "NOT is_archive_remnant AND NOT has_duplicate_key AND is_first_report_of_day AND NOT is_retest_after_rejection"),
+    ]
+    funnel, previous = [], None
+    for label, source, condition in steps:
+        rows = raw_reports if source == "raw" else one(f"SELECT count(*) FROM inspection_rows WHERE {condition}")
+        funnel.append({"step": label, "rows": rows, "removed": None if previous is None else previous - rows})
+        previous = rows
+    default_filter = steps[-1][2]
+    calendar_year_rows = one(f"SELECT count(*) FROM inspection_rows WHERE {default_filter} AND is_first_report_in_calendar_year")
+    funnel.append({"step": "alternative last step: first report of the car in the calendar year",
+                   "rows": calendar_year_rows, "removed": funnel[-2]["rows"] - calendar_year_rows})
+    funnel_frame = con.sql("SELECT * FROM (VALUES " + ", ".join(
+        f"({i}, '{r['step']}', {r['rows']}, {r['removed'] if r['removed'] is not None else 'NULL'})"
+        for i, r in enumerate(funnel, 1)) + ") AS t(step_number, step, rows_left, rows_removed)").df()
+    funnel_frame.to_csv(tables_dir / "data_funnel.csv", index=False)
+
+    # --- Class balance of every target variant on the default filter, overall and per year.
+    targets = ["has_any_record", "has_defect_or_advice", "has_reject_or_repair_advice",
+               "has_reject_point", "has_reject_point_excl_210", "is_rejected"]
+    shares = ", ".join(f"round(100.0 * avg({t}::INTEGER), 2) AS pct_{t}" for t in targets)
+    balance_frame = con.sql(f"""
+        SELECT 'all years' AS report_year, count(*) AS inspections, {shares}
+        FROM inspection_rows WHERE {default_filter}
+        UNION ALL
+        SELECT CAST(year(report_date) AS VARCHAR), count(*), {shares}
+        FROM inspection_rows WHERE {default_filter} GROUP BY year(report_date)
+        ORDER BY 1""").df()
+    balance_frame.to_csv(tables_dir / "class_balance.csv", index=False)
+
+    # --- Gaps between consecutive reports of the same car. This is the evidence for the
+    # re-test rule: after a rejection the next report comes within days, otherwise after
+    # about one or two years.
+    gaps_frame = con.sql("""
+        SELECT CASE WHEN previous_inspection_rejected THEN 'previous report was a rejection'
+                    ELSE 'previous report was a pass' END AS previous_report,
+               CASE WHEN days_since_previous_inspection = 0 THEN '0 same day'
+                    WHEN days_since_previous_inspection <= 7 THEN '1 to 7 days'
+                    WHEN days_since_previous_inspection <= 30 THEN '8 to 30 days'
+                    WHEN days_since_previous_inspection <= 60 THEN '31 to 60 days'
+                    WHEN days_since_previous_inspection <= 180 THEN '61 to 180 days'
+                    WHEN days_since_previous_inspection <= 300 THEN '181 to 300 days'
+                    WHEN days_since_previous_inspection <= 430 THEN '301 to 430 days (about a year)'
+                    ELSE 'over 430 days' END AS days_since_previous_report,
+               count(*) AS reports,
+               round(100.0 * avg(is_rejected::INTEGER), 2) AS pct_rejected,
+               round(100.0 * avg(has_reject_point), 2) AS pct_has_reject_point
+        FROM inspection_rows
+        WHERE NOT is_archive_remnant AND days_since_previous_inspection IS NOT NULL
+        GROUP BY ALL
+        ORDER BY 1, min(days_since_previous_inspection)""").df()
+    gaps_frame.to_csv(tables_dir / "inspection_gaps.csv", index=False)
+
+    con.close()
+    shutil.rmtree(work_dir, ignore_errors=True)
+    log(f"join: done in {(time.time() - started) / 60:.1f} min")
+    return {"funnel": funnel_frame, "class_balance": balance_frame, "gaps": gaps_frame,
+            "orphan_defect_keys": orphan_defect_keys, "rows": rows_written}
 
 
 # =============================================================================
@@ -529,6 +836,7 @@ def main():
     parser = argparse.ArgumentParser(description="BDMA Group 12, Part B analysis")
     parser.add_argument("--pull", action="store_true", help="download the raw data from the RDW API")
     parser.add_argument("--smoke-test", action="store_true", help="tiny test download into data/raw_smoke_test")
+    parser.add_argument("--join", action="store_true", help="rebuild the joined table from data/raw")
     arguments = parser.parse_args()
     if arguments.smoke_test:
         pull_raw_layer(raw_dir=DATA_DIR / "raw_smoke_test", smoke_test=True)
@@ -537,6 +845,11 @@ def main():
         pull_raw_layer()
     if not (RAW_DIR / "_pull_manifest.json").exists():
         log("No raw data on disk yet. Run with --pull, or copy the shared data into data/ (see README).")
+        return
+    if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.join:
+        result = build_joined_table()
+        for name in ("funnel", "class_balance", "gaps"):
+            print(f"\n{name}\n{result[name].to_string(index=False)}")
 
 
 if __name__ == "__main__":
