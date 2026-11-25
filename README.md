@@ -37,7 +37,7 @@ python3 -m venv .venv
 
 ## Getting the data (teammates)
 
-1. Download `clean_inspections.parquet` from the shared Google Drive folder "BDMA Group 12 - RDW APK data".
+1. Download `clean_inspections.parquet` from the shared Google Drive folder "BDMA Group 12 - RDW APK data": https://drive.google.com/drive/folders/1FpiOfiIiIjKbIljoQogaB4HOOW_vEAjz
 2. Put it in `data/processed/` inside this repo.
 3. Read `HANDOFF.md` first. It explains the columns, the target variants and what must not be used as a feature.
 
