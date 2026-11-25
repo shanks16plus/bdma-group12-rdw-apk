@@ -1,6 +1,8 @@
 # Data (too large for GitHub)
-data/
+data/*
+!data/DATA_VERSION.md
 *.csv
+!outputs/tables/*.csv
 *.parquet
 
 # Python

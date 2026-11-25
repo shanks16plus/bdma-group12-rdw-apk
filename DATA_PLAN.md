@@ -6,11 +6,52 @@
 
 ---
 
+## 0. Verification status (read this first)
+
+Gemini (an AI assistant) wrote this plan on 2026-11-25 from a one-day sample. The same day Claude Code (another AI assistant) checked it claim by claim against the live RDW API. The evidence is saved under `data/explore/verify/` (not in git). Where this section and a later section disagree, this section is right.
+
+**Confirmed**
+
+| Claim | Evidence |
+|---|---|
+| Dataset ids, row counts, column counts (11, 8, 8, 98, 36), licence CC0 | Live metadata and count(*). Every sum in Sections 2 and 3 recomputed |
+| Under `AL` the only report type is `periodieke controle` | Group-by on the full table |
+| The join key (kenteken, report date, report time, approval type) matches 100% | The sample day and three other dates: no defect row without its inspection, no duplicate key |
+| A rejection is coded `vervaldatum_keuring = 0`, never missing, and every rejected report has at least one reject-point code | Column statistics of the full table, the sample day and three other dates |
+| The base rates T1 to T6 in Section 5 | Recomputed exactly (N = 26,356) |
+| The sample day is typical | 757 days of APK light reports: 42.2% have a reject-point code, pooled and on the sample day |
+| Inspections exist only for plates still in the vehicle table | Random samples of 4,000 plates on four dates: 15,999 of 16,000 found |
+| No report date needs more than one request | The busiest date (2026-06-03) has 39,875 reports, the limit is 50,000 |
+| The numbers in this plan come from code | 222 of 256 appear verbatim in script output. The other 34 are rounded or derived and were recomputed |
+
+**Corrected**
+
+| Was | Is | Why |
+|---|---|---|
+| `export_indicator = Ja` for 11.1% (mid-2024) and 6.2% (mid-2025) | 8.8% (December 2023), 7.4% (June 2024), 5.0% (June 2025), 1.6% (June 2026) | The first test took the first 1,000 plates in plate order, which are old cars. Random samples correct it. The conclusion stands: the field changes after the inspection and must not be a feature |
+| "RDW purges scrapped vehicles", "direct proof" of survivorship bias | Reports of old dates disappear every day, together with their vehicles | That is what the counts show. Why a vehicle left the register is not in the data |
+| "Rolling 3-year archive", "about 35 complete months" | Complete from Monday 2023-11-27. 34 complete months (2024-01 to 2026-10). Older rows are remnants | Daily counts |
+| 754 active numeric codes, classes adding up to 981 of 1,002 | 753 active three-digit codes. A further 40 codes (two digits, most with a letter) were missed, and two of them (`48A`, `50A`) are real defects in the data | Lookup table and a count per code over the full table |
+| T4 = "numeric codes only" | T4 = any code other than AC, RA and OP | Otherwise `48A` and `50A` are lost |
+| "39.95% of approved cars have reject-point defects" | 39.84% (10,265 of 25,764) on the first-of-day base | The 39.95% came from a table with a different base |
+| The transmission table matches only 32% of cars | Not valid, to be tested again | The test looked up 50 type-approval numbers for 100 cars |
+| A brand effect "even at equal age" | Raw rates only | The comparison was not age-controlled |
+| Vehicle table read with `$offset` paging | Read in plate order | With `$offset` a page deep in the table took up to 38 seconds. In plate order 50,000 rows take about 5 seconds |
+
+**Still provisional**
+
+- Every share in Section 6.1 and the missing-value labels come from one day. Phase 2 recomputes them on the full data.
+- The rule "first inspection per car per calendar year" in Section 3 is untested. Phase 1 measures the gaps between inspections of the same car before the flag is defined.
+- The legal names of the code families and the APK interval rules in Section 8 are not sourced yet. They go into `SOURCES.md` with an RDW reference.
+- English meanings for the 98 vehicle and 36 fuel fields come with the Phase 2 data dictionary. RDW publishes no descriptions for the vehicle fields in the API metadata.
+
+---
+
 ## 1. System Resources & Environment
 
 | Resource | Measured Value | Notes |
 |---|---|---|
-| **Disk (`df -h ~`)** | **64 GiB available** of 460 GiB (85% full) | Earlier reading at session start was 15 GiB free (97% full) before macOS APFS purgeable space cleared. We still enforce the strict storage cap (< 8 GB raw, < 10 GB total `data/`, > 20 GB free). |
+| **Disk (`df -h ~`)** | **113 GiB available** of 460 GiB (74% used), measured 2026-11-25 after a restart | Earlier readings the same day were 15, 64 and 71 GiB free. The storage cap stays in force (under 8 GB raw, under 10 GB for all of `data/`, over 20 GB free). |
 | **RAM (`hw.memsize`)** | **16 GB** (`17,179,869,184` bytes) | All full-table joins and aggregations will run out-of-core via **DuckDB** on compressed Parquet so full tables never sit in RAM at once. |
 | **Python Environment** | Python 3.12.13 in `.venv/` | Core packages installed and pinned in `requirements.txt`: `pandas==3.1.1`, `duckdb==2.0.1`, `pyarrow==26.0.1`, `scikit-learn==1.9.1`, `statsmodels==0.15.0`, `matplotlib==3.11.2`, `seaborn==0.13.2`, `requests==2.34.2`, `python-dotenv==1.2.4`. |
 
@@ -22,7 +63,7 @@ All five dataset IDs were verified directly via `https://opendata.rdw.nl/api/vie
 
 | Role | RDW Dataset Name | Dataset ID | Total Rows (API) | Columns | Date Span |
 |---|---|---|---:|---:|---|
-| Inspections | Meldingen Keuringsinstantie | `sgfe-77wx` | 24,930,571 | 11 | `20220602` – `20261123` (full coverage from late Nov 2023) |
+| Inspections | Meldingen Keuringsinstantie | `sgfe-77wx` | 24,930,571 | 11 | `20220602` – `20261123` (complete from 2023-11-27, older rows are remnants, see 3.2) |
 | Defects found | Geconstateerde Gebreken | `a34c-vvps` | 24,612,204 | 8 | `20220602` – `20261123` |
 | Defect lookup | Gebreken | `hx2c-gt7k` | 1,002 | 8 | Reference table (790 active, 212 retired codes) |
 | Vehicles | Gekentekende_voertuigen | `m9d7-ebf2` | 16,892,752 | 98 | Current register snapshot (10,839,415 `Personenauto`) |
@@ -71,14 +112,18 @@ Across all 24,930,571 rows in `sgfe-77wx`, there are **exactly 9 combinations** 
 
 | Year | `sgfe-77wx` (`AL`) Rows | `a34c-vvps` (`AL`) Rows | Coverage Notes |
 |---:|---:|---:|---|
-| 2022 | 46,164 | 41,822 | Sparse historical tail (45,588 in 2022-06; ~90/month Jul–Dec) |
-| 2023 | 579,414 | 518,840 | Rolling 3-year window starts late **Nov 2023** (100k in Nov, 479k in Dec; <130/mo Jan–Oct) |
+| 2022 | 46,164 | 41,822 | Remnants: two full days in June 2022 and a thin trickle |
+| 2023 | 579,414 | 518,840 | Complete from Monday **2023-11-27**. Before that 0 to 4 reports a day |
 | **2024** | **7,527,497** | **7,091,795** | **Complete calendar year** (514k–700k/month; August summer dip) |
 | **2025** | **7,938,969** | **7,777,119** | **Complete calendar year** (519k–748k/month) |
 | **2026** | **7,435,579** | **7,266,631** | **Complete YTD through 2026-11-23** (494k–782k/month) |
-| **Total `AL`** | **23,527,623** | **22,696,207** | **~35 complete months (`2024-01` – `2026-11`)** |
+| **Total `AL`** | **23,527,623** | **22,696,207** | **34 complete months (`2024-01` to `2026-10`), plus 2023 from 27 November and November 2026 to the 23rd** |
+
+**How the archive behaves.** The data is complete from Monday 2023-11-27 (24,330 reports that day), three years before the pull. Older rows are remnants: two full days (2022-06-02 and 2022-06-03, about 22,700 reports each) and about 1,350 scattered reports up to 2023-11-26, together with about 4,500 defect rows that have no inspection (4,228 of them on 2022-08-23). They are pulled and flagged, not used for modelling by default. Saturdays and Sundays carry almost no reports (fewer than 10 a day).
 
 **Unit of Observation:** One periodic APK inspection (`soort_erkenning_keuringsinstantie = 'AL'`) of a registered passenger car (`voertuigsoort = 'Personenauto'`), with the default modelling filter selecting the **first `AL` inspection per `kenteken` per calendar year** (non-first inspections kept in `data/processed/clean_inspections.parquet` with `is_first_inspection_in_year = False` and `is_same_day_reinspection` flags).
+
+*The calendar-year rule is not tested yet. Phase 1 measures the gaps between consecutive inspections of the same car on the full data and compares it with a rule based on the days since a rejection, before the flag is defined.*
 
 ---
 
@@ -86,9 +131,9 @@ Across all 24,930,571 rows in `sgfe-77wx`, there are **exactly 9 combinations** 
 
 | Join | Exact Join Key | Measured Match Rate | Key Format & Edge-Case Findings |
 |---|---|---:|---|
-| `a34c-vvps` → `sgfe-77wx` | `(kenteken, meld_datum_door_keuringsinstantie, meld_tijd_door_keuringsinstantie, soort_erkenning_keuringsinstantie)` | **100.00%** (30,952 / 30,952) | `meld_tijd` is integer HHMM without leading zero (3 digits before 10:00, e.g. `949`; 4 digits from 10:00, e.g. `1404`). Normalize to 4-char zero-padded string `HHMM`. Including `soort_erkenning_keuringsinstantie` eliminates all 16/31,557 same-minute collisions (all were heavy vehicles getting `AZ` + `TA` simultaneously), yielding **0 duplicates**. |
+| `a34c-vvps` → `sgfe-77wx` | `(kenteken, meld_datum_door_keuringsinstantie, meld_tijd_door_keuringsinstantie, soort_erkenning_keuringsinstantie)` | **100.00%** (30,952 / 30,952) | `meld_tijd` is integer HHMM without leading zero (3 digits before 10:00, e.g. `949`; 4 digits from 10:00, e.g. `1404`). Normalize to 4-char zero-padded string `HHMM`. Including `soort_erkenning_keuringsinstantie` eliminates all 16/31,557 same-minute collisions (all were heavy vehicles getting `AZ` + `TA` simultaneously), yielding **0 duplicates**. Confirmed on three other dates (2024-06-12, 2025-06-11, 2026-06-10): no defect row without its inspection, no duplicate key, no code repeated within a report. Both tables must be normalised the same way (padding only one side loses 12.5% of the matches). |
 | `a34c-vvps` → `hx2c-gt7k` | `gebrek_identificatie` | **100.00%** (30,952 / 30,952) | `hx2c-gt7k` has 1,002 unique `gebrek_identificatie` codes (1:1 lookup). |
-| `sgfe-77wx` → `m9d7-ebf2` | `kenteken` | **100.00%** on `2026-11-19` (31,557/31,557); **100.00%** on `2025-06-18` (991/991), `2024-06-18` (994/994), `2024-01-15` (990/990) | **Critical survivorship & leakage finding:** Match rate stays 100% in 2024–2025 because RDW purges *scrapped* (`gesloopt`) vehicles from **both** `m9d7-ebf2` and `sgfe-77wx`, while retaining *exported* vehicles in `m9d7-ebf2` with `export_indicator = 'Ja'`. Indeed, `export_indicator = 'Ja'` is **11.1%** for mid-2024 inspections, **6.2%** for mid-2025, and **~0%** for Nov 2026 — proving both (a) `export_indicator` is severe post-inspection leakage and (b) older years suffer mild **survivorship bias** (older defect-prone cars later scrapped drop out of earlier years, explaining why 2024 has 7.53M AL rows vs 7.94M in 2025). |
+| `sgfe-77wx` → `m9d7-ebf2` | `kenteken` | **100.00%** on `2026-11-19` (31,557/31,557). On random samples of 4,000 plates per date: 3,999 (2023-12-13), 4,000 (2024-06-12), 4,000 (2025-06-11), 4,000 (2026-06-10) | **Survivorship and leakage.** Inspection reports exist only for plates that are still in the vehicle table, and reports of old dates disappear every day (about 2,000 between the refreshes of 24 and 25 November 2026; 2.4% to 2.8% of mid-2025 reports were gone within 15 months). Exported vehicles stay in the table with `export_indicator = 'Ja'`. That share is **8.8%** for reports of December 2023, **7.4%** for June 2024, **5.0%** for June 2025 and **1.6%** for June 2026, so the field is set after the inspection and must not be a feature. (The 11.1% and 6.2% first reported here came from the first 1,000 plates in plate order, which are old cars.) The data does not say why a vehicle left the register. |
 | `sgfe-77wx` (`AL`) → `8ys7-d773` | `kenteken` (pre-aggregated 1 row/plate) | **100.00%** for `AL` (29,741 / 29,741) | Only unpowered heavy trailers under `AZ` lack fuel rows (46.7% match for `AZ`). Among passenger cars, **88.7%** have 1 fuel row, **11.3%** have 2 rows (`Benzine+Elektriciteit` 10.2%, `Benzine+LPG` 0.8%, `Diesel+Elektriciteit` 0.2%), and **0.02%** have 3 rows. We **must aggregate `8ys7-d773` to 1 row per `kenteken`** before joining to avoid multiplying inspection rows. |
 
 ---
@@ -99,11 +144,12 @@ Inspecting all 1,002 codes in `hx2c-gt7k` and crossing them with `2026-11-19` `A
 
 | Code Class | Count in `hx2c-gt7k` | Meaning in Dutch APK Law | Top Observed Examples (Sample) | Repair Needed at APK? |
 |---|---:|---|---|---|
-| **Numeric 3-digit (`005`–`999`)** | 754 active (+47 retired) | **Mandatory APK defects** (EU Directive 2014/45/EU). Car cannot pass unless repaired (either repaired during APK before approval, or formally rejected). | `210` tire pressure (2,377), `205` worn tire tread <1.6mm (2,088), `516` headlight aim (1,704), `497` plate light (1,560), `584` side light (990), `391` wipers (827), `203` damaged tire (726), `115` exhaust leak (567), `289` binding brake (515), `178` CV boot (506) | **Yes — mandatory repair/adjustment** (note: `210` is quick tire inflation) |
+| **Numeric 3-digit (`005`–`999`)** | 753 active (+47 retired) | **APK reject points** (afkeurpunten; the legal reference still has to be sourced). Car cannot pass unless repaired (either repaired during APK before approval, or formally rejected). | `210` tire pressure (2,377), `205` worn tire tread <1.6mm (2,088), `516` headlight aim (1,704), `497` plate light (1,560), `584` side light (990), `391` wipers (827), `203` damaged tire (726), `115` exhaust leak (567), `289` binding brake (515), `178` CV boot (506) | **Yes — mandatory repair/adjustment** (note: `210` is quick tire inflation) |
 | **`RA1`–`RA8`** | 7 active (+1 retired) | **Reparatieadviespunten** (Repair Advisory items: dashboard safety warning lights & non-engine fluid leaks). Car may pass APK, but repair is advised promptly. | `RA2` excessive fluid leak (1,308), `RA1` airbag/seatbelt warning light (466), `RA3` ESC light, `RA4` TPMS light, `RA5` electric power steering light | **Usually yes / quoted by garage** |
 | **`AC1`–`AC5`** | 5 active | **Adviescodes** (Wear Advisories: components still legal today, approaching limit). | `AC1` tire tread 1.6–2.5 mm (2,017), `AC4` steering/ball joint play ≤1.0 mm (1,027), `AC5` brake mechanical wear (831), `AC2` shock leak, `AC3` rust 1.5–2.0E | **No immediate mandatory repair** (future wear warning) |
 | **`OP1`–`OP2`** | 2 active | **Opmerkingcodes** (Inspection remarks: covered part could not be assessed / multi-fuel check not possible). | `OP1` covered component not assessed, `OP2` not all fuels checked (50 total) | **No — not a vehicle defect** |
-| Legacy `A02`–`O06` | 0 active (165 retired) | Pre-May-2018 APK codes (0 rows in 2022–2026). | — | N/A |
+| Legacy letter codes (`A02`–`O06`) | 147 retired | Codes from before the current system. No rows in APK light data. | — | N/A |
+| Two digits, most with a letter (`01A`–`99A`, `31`) | 23 active (+17 retired) | Mostly tachograph and administrative codes of other approval types. **`48A` (towing eye bush cracked) and `50A` (particulate filter not working) do occur in APK light data (764 rows)** and are real defects. | `50A`, `48A` | **Yes.** Count them with the reject points |
 
 ### Empirical Base Rates Across Candidate Target Definitions (`N = 26,356` first-per-day `AL` passenger cars, `2026-11-19`)
 
@@ -112,9 +158,13 @@ Inspecting all 1,002 codes in `hx2c-gt7k` and crossing them with `2026-11-19` `A
 | **T1** `has_any_record` | Any row in `a34c-vvps` (all codes) | **50.09%** | 13,203 | Includes 9 pure `OP*` non-defect remarks (0.03%). |
 | **T2** `has_defect_excl_op` | Numeric + `RA*` + `AC*` (excl. `OP*` remarks) | **50.06%** | 13,194 | Cleanest literal match to "at least one defect/advisory found"; nearly 50/50 balanced. |
 | **T3** `has_repair_or_ra` | Numeric + `RA*` (excl. `AC*` wear advisories & `OP*`) | **44.46%** | 11,718 | Captures all mandatory APK fixes + active fault/leak repair advisories. |
-| **T4** `has_mandatory_defect` | **Mandatory numeric APK codes only** (excl. `AC*`, `RA*`, `OP*`) | **41.19%** | 10,857 | **RECOMMENDED PRIMARY TARGET:** Every positive case represents a legally binding APK defect requiring workshop intervention (either repaired during APK — 39.95% of approved cars — or causing rejection — 2.25%). Still very well balanced (41%/59%). |
+| **T4** `has_mandatory_defect` | **Mandatory numeric APK codes only** (excl. `AC*`, `RA*`, `OP*`) | **41.19%** | 10,857 | **RECOMMENDED PRIMARY TARGET:** Every positive case represents a legally binding APK defect requiring workshop intervention (either repaired during APK — 39.84% of approved cars — or causing rejection — 2.25%). Still very well balanced (41%/59%). |
 | **T5** `has_mandatory_excl_210` | Numeric codes excl. tire-pressure code `210` | **37.28%** | 9,825 | Valuable sensitivity check (excludes trivial air-pump top-up). |
 | **T6** `is_formal_rejection` | `vervaldatum_keuring == 0` or NaN | **2.25%** | 592 | Too narrow for garage planning: misses the ~39% of cars repaired *before* passing sign-off. |
+
+**Rule for T4 (corrected).** T4 counts any code other than `AC*`, `RA*` and `OP*`, not "numeric codes". Otherwise the real defects `48A` and `50A` are lost (383 inspections in three years).
+
+**Is the sample day typical?** Yes. Over 757 days (December 2023 to 23 November 2026, all APK light vehicles) the share of reports with a reject-point code is 42.2% pooled and 42.2% on the sample day. The daily 5th to 95th percentile is 40.3% to 43.7%, and the yearly values are 41.9% (2024), 42.6% (2025) and 42.1% (2026).
 
 **Design decision:** Keep **all defect count breakdowns** (`n_defects_total`, `n_defects_mandatory`, `n_defects_ra`, `n_defects_ac`, `n_defects_op`, `n_defects_excl_210`, plus `is_formal_rejection`) in `data/processed/clean_inspections.parquet`. We recommend **T4 (`has_mandatory_defect`, positive class = 1: at least one mandatory numeric APK defect found, 41.2% base rate)** as the primary target because it aligns directly with our APK garage chain's mechanic-time and parts-planning decision, while keeping **T2 (50.1%)** and **T5 (37.3%)** immediately testable if you or the group prefer the broader or stricter definition. *(Please confirm T4 vs T2/T3 before Phase 1.)*
 
@@ -124,13 +174,15 @@ Inspecting all 1,002 codes in `hx2c-gt7k` and crossing them with `2026-11-19` `A
 
 ### 6.1 Primary Candidate Features (Non-Leaking, Known at Booking Time)
 
+*Every share in this table comes from the one-day sample and is provisional. Phase 2 recomputes them on the full data.*
+
 All candidate features are fixed at manufacture/registration or strictly computable as of the inspection date (`meld_datum_door_keuringsinstantie`):
 
 | Feature / Source | Source Table | Sample Miss % (`Personenauto`) | Initial Missingness Diagnosis | Notes / Usefulness |
 |---|---|---:|---|---|
 | `vehicle_age_years` (from `datum_eerste_toelating`) | `m9d7-ebf2` + `sgfe-77wx` | 0.00% | Complete | Strongest univariate signal: mandatory defect rate rises from **20.5%** (≤4y) to **55.0%** (>20y). |
 | `is_imported`, `years_in_nl` (from `datum_eerste_tenaamstelling_in_nederland`) | `m9d7-ebf2` | 0.03% | Negligible (MCAR) | Fixed at first NL registration; captures imported used vehicles. |
-| `merk` (brand) | `m9d7-ebf2` | 0.00% | Complete | 120 brands; strong signal even at equal age (e.g. BMW 30.0% mandatory vs Peugeot 47.2%). Group tail into `OTHER` inside pipeline. |
+| `merk` (brand) | `m9d7-ebf2` | 0.00% | Complete | 120 brands; raw rates differ by brand (e.g. BMW 30.0% against Peugeot 47.2%), not yet controlled for age. Group tail into `OTHER` inside pipeline. |
 | `handelsbenaming` (model) | `m9d7-ebf2` | 0.00% | Complete | High cardinality (1,872 in sample); keep in handoff for top-model or out-of-fold reliability features. |
 | `inrichting` (body type) | `m9d7-ebf2` | 0.00% | Complete | 12 clean categories (hatchback, MPV, stationwagen, sedan, etc.). |
 | `massa_ledig_voertuig`, `massa_rijklaar`, `toegestane_maximum_massa_voertuig`, `technische_max_massa_voertuig` | `m9d7-ebf2` | 0.00%–0.15% | Complete / negligible | Curb & gross weight; allows derived `payload_capacity_kg`. Note: `massa_rijklaar ≈ massa_ledig_voertuig + 100` (collinear — keep both in handoff, select one in modelling). |
@@ -178,7 +230,7 @@ We queried the `opendata.rdw.nl` catalog (100 datasets) and empirically inspecte
 | Extra RDW Table | Dataset ID | Rows | Cols | Join Key & Empirical Test | Recommendation |
 |---|---|---:|---:|---|---|
 | **Gekentekende_voertuigen_carrosserie** | `vezc-m2t6` | 13,072,092 | 4 | `kenteken` (99.5% match on 200 passenger cars). Gives EU body style (`Hatchback`, `MPV`, `Stationwagen`, `Sedan`). | **Skip for now:** Nearly identical to `inrichting` already in `m9d7-ebf2` (0% missing). |
-| **TGK Versnelling Uitvoering** (Transmission!) | `7rjk-eycs` | 5,821,055 | 8 | `(typegoedkeuringsnummer, variant, uitvoering)`. **Empirically tested:** Only **32.0% exact match rate** (`M` manual 27, `A` auto 4, `C` CVT 1, missing 68/100) — older vehicles pre-date EU TGK records (severe age-skewed MAR). | **Skip for now; keep keys (`typegoedkeuringsnummer`, `variant`, `uitvoering`) in handoff** so transmission could be joined later if desired (~110 MB extra). |
+| **TGK Versnelling Uitvoering** (transmission) | `7rjk-eycs` | 5,821,055 | 8 | `(typegoedkeuringsnummer, variant, uitvoering)`. The 32.0% match rate first reported here is **not valid**. The test looked up only the first 50 type-approval numbers for 100 cars, capped the answer at 5,000 rows, and counted every other car as unmatched. | **Open.** Keep the three keys in the handoff file and test the match properly before deciding. |
 | **TGK Aandrijving Uitvoering** | `4by9-ammk` | 6,146,007 | 16 | Same EU TGK key (~32% coverage on older fleet). Motor code & hybrid flags (already mostly in `8ys7-d773`). | **Skip** (low historical coverage, mostly redundant with `8ys7-d773`). |
 | **TGK Basis Uitvoering** | `byxc-wwua` | 6,603,016 | 48 | Same EU TGK key (~32% coverage); dimensions/weights already in `m9d7-ebf2`. | **Skip**. |
 | **Gekentekende_voertuigen_assen** | `3huj-srit` | 27,539,811 | 16 | `kenteken`; includes `aangedreven_as` (driven axle: FWD/RWD/AWD), track width, max axle load. | **Skip by default:** Largest extra table (27.5M rows, ~450 MB Parquet + ~25 min pull) for modest incremental signal on passenger cars. |
@@ -202,7 +254,7 @@ We queried the `opendata.rdw.nl` catalog (100 datasets) and empirically inspecte
 | **6. Import & Dutch tenure features** (`is_imported`, `age_at_import_years`, `years_in_nl`) | Feature | Imported used cars differ systematically in maintenance history and age distribution; strictly fixed before inspection. | **YES** (`datum_eerste_toelating` & `datum_eerste_tenaamstelling_in_nederland` in `m9d7-ebf2`). | 0 MB extra. |
 | **7. Engineering stress ratios** (`power_to_weight`, `kw_per_liter` downsizing proxy, `payload_capacity_kg`, `towing_capable`, `bpm_to_price_ratio`) | Feature | Captures mechanical stress (e.g. high-output small turbo engines, heavy EVs/SUVs on suspension/tires) beyond raw mass/age. | **YES** (all inputs in `m9d7-ebf2` + `8ys7-d773`). | 0 MB extra. |
 | **8. Out-of-fold Brand & Model reliability** (`merk` / `handelsbenaming` historical defect rate) | Feature | Captures model-specific reliability (e.g. known rust/suspension issues on specific models) — must be computed **inside training folds only** (zero target leakage). | **YES** (`merk` and `handelsbenaming` kept in handoff). | 0 MB extra. |
-| **9. Transmission type (manual vs automatic/CVT)** | Extra-Table Feature | Automatic gearboxes / heavier drivetrains may correlate with brake/suspension wear. | **Ruled out by default** (only 32% match rate in `7rjk-eycs`, skewed to newer cars). | +~110 MB raw Parquet, +~15 min pull (can be added later via retained TGK keys). |
+| **9. Transmission type (manual vs automatic/CVT)** | Extra-Table Feature | Automatic gearboxes / heavier drivetrains may correlate with brake/suspension wear. | **Open** (the 32% match rate was a test artefact, see Section 7). | +~110 MB raw Parquet, +~15 min pull (can be added later via retained TGK keys). |
 | **10. Driven axle (FWD / RWD / AWD) & axle load** | Extra-Table Feature | AWD/RWD drivetrain complexity and rear-axle load wear. | **Ruled out by default** (`3huj-srit` has 27.5M rows). | +~450 MB raw Parquet, +~25 min pull. |
 | **11. Multi-year history before Nov 2023 & Garage ID & Exact Mileage** | External / Unavailable | Odometer reading, inspection station identity, and pre-Nov-2023 inspections are **not published in RDW Open Data** (privacy / rolling 3-year retention). | **Unavailable in RDW Open Data** — explicitly document as a key limitation in Report Components 2 & 6. | N/A (not available via API). |
 
@@ -210,36 +262,32 @@ We queried the `opendata.rdw.nl` catalog (100 datasets) and empirically inspecte
 
 ## 9. Exact Row Filters, Count Queries, Storage & Runtime Estimates
 
-### 9.1 Exact API Filters (Broad Raw Layer — "Download Broadly, Filter Late")
+### 9.1 Download method (decided, running since 2026-11-25)
 
-1. **`sgfe-77wx` (`data/raw/inspections.parquet`):**
-   - `$where`: `soort_erkenning_keuringsinstantie = 'AL'` (plus date window per chosen option below).
-   - Columns: **ALL 11 columns**.
-   - Paging strategy: **Day-chunked `.json` requests** (`meld_datum_door_keuringsinstantie = YYYYMMDD`, `$limit=50000`, `$order=kenteken, meld_tijd_door_keuringsinstantie`), empirically benchmarked at **19,607 rows/s (1.52s/day)** — 10.6× faster than unfiltered `$offset` paging, completely immune to deep-offset degradation, and naturally resumable by date!
-2. **`a34c-vvps` (`data/raw/defects_found.parquet`):**
-   - `$where`: `soort_erkenning_keuringsinstantie = 'AL'` (matching date window).
-   - Columns: **ALL 8 columns**.
-   - Paging strategy: Day-chunked `.json` requests (`$limit=50000`, `$order=kenteken, meld_tijd_door_keuringsinstantie, gebrek_identificatie`), ~1.6–1.8s/day.
-3. **`hx2c-gt7k` (`data/raw/defect_lookup.parquet`):**
-   - No filter; **ALL 1,002 rows, ALL 8 columns** (<1 second, 26 KB).
-4. **`m9d7-ebf2` (`data/raw/vehicles.parquet`):**
-   - `$where`: `voertuigsoort = 'Personenauto'` (**10,839,415 rows**, ALL 98 columns).
-   - Paging strategy: Socrata API paging (`$limit=50000`, `$order=:id`) via the `.csv` resource endpoint streamed directly in memory into compressed Parquet row-groups (**never saving CSV files to disk**), empirically benchmarked at **5,237 rows/s** (4.1× faster than `.json` at 1,273–2,106 rows/s!). *(If you prefer strict `.json` only, runtime for `m9d7-ebf2` increases from ~34 min to ~86 min.)*
-5. **`8ys7-d773` (`data/raw/fuel.parquet`):**
-   - No `$where` (table lacks `voertuigsoort`; **17,067,466 rows**, ALL 36 columns).
-   - Paging strategy: `.json` paged (`$limit=50000`, `$order=:id`), empirically benchmarked at **39,844 rows/s** (~7–9 min!).
+The pull is `pull_raw_layer()` in `part_b_analysis.py`, started with `python part_b_analysis.py --pull`. It runs unattended, can be stopped and started again, and stops with an error if a count does not match.
 
-### 9.2 Storage & Pull-Time Comparison (Choose One Option to Approve)
+| Table | Filter at the API | How it is read | Check |
+|---|---|---|---|
+| `sgfe-77wx` inspections | `soort_erkenning_keuringsinstantie = 'AL' AND meld_datum_door_keuringsinstantie <= 20261124` | One request per report date, one Parquet file per month | Rows received per date must equal the count(*) per date taken before the pull |
+| `a34c-vvps` defects | same | same | same |
+| `hx2c-gt7k` lookup | none | One request | count(*) |
+| `m9d7-ebf2` vehicles | `voertuigsoort = 'Personenauto'` | In plate order, 25,000 rows per request (`kenteken > '<last plate>'` with `$order=kenteken`) | Rows so far must equal count(*) up to the last plate, checked along the way, and the total must equal count(*) |
+| `8ys7-d773` fuel | none (the table has no vehicle-type field) | In plate order, 50,000 rows per request. The last plate of a full page is dropped and read again, so the fuel rows of one car are never split | same |
 
-Estimates use empirical `zstd` Parquet bytes/row multiplied by a **1.35× safety factor** for multi-year dictionary cardinality. All options easily fit under the **8 GB raw / 10 GB total `data/` cap** and leave **> 59 GB free** on your 64 GB free disk:
+All columns of every table are kept as text, exactly as the API sends them (JSON, no CSV export). Every report date RDW still holds is pulled, back to 2022-06-02, because the extra rows cost almost nothing and give more history. The remnants before 2023-11-27 are flagged later, not dropped.
 
-| Pull Option | History Window | Total Rows (`insp` / `defs` / `veh` / `fuel`) | Est. `data/raw/` | Est. `data/processed/` + `final/` | Est. Total `data/` | Est. Pull Time (No App Token, 1 thread) | Est. Pull Time (With Free App Token in `.env`, 3 workers) | Keeps History Features? |
-|---|---|---|---:|---:|---:|---:|---:|---|
-| **Option 1 (RECOMMENDED): Full RDW `AL` archive** | All complete years `2024-01-01` – `2026-11-23` (+ optional 2022–2023 tail = +15 MB, +1m) | 22.90M / 22.14M / 10.84M / 17.07M | **~1.75 GB** | ~1.69 GB + 0.43 GB | **~3.88 GB** | **~85–95 min** (`sgfe` 22m + `a34c` 25m + `veh` 34m + `fuel` 8m) | **~28–35 min** | **YES — both annual & biennial (4–8y) cars** + clean 2025→2026 split |
-| **Option 2: Rolling 24 full months** | `2024-11-01` – `2026-10-31` | 16.01M / 15.61M / 10.84M / 17.07M | **~1.59 GB** | ~1.18 GB + 0.43 GB | **~3.20 GB** | **~70–80 min** | **~22–28 min** | Partial (annual >8y cars only; misses 2-year APK cars) |
-| **Option 3: Rolling 12 full months** | `2025-11-01` – `2026-10-31` | 8.11M / 7.91M / 10.84M / 17.07M | **~1.40 GB** | ~0.60 GB + 0.43 GB | **~2.43 GB** | **~55–65 min** | **~18–22 min** | **NO** (rules out prior-APK history completely) |
+Count queries, run by the code before each pull:
 
-> **Runtime Notice (> 20 minutes):** Even Option 3 exceeds 20 minutes sequentially without an App Token because `m9d7-ebf2` alone has 10.84M wide passenger-car rows (~34 min sequentially via paged API). **Recommendation:** Create a free RDW/Socrata App Token (takes ~2 minutes at `opendata.rdw.nl/profile/edit/developer_settings`) and place `RDW_APP_TOKEN=<your_token>` in `.env` (already gitignored). That avoids throttling and lets us pull **Option 1 (full 2024–2026 history, ~1.75 GB raw)** safely and resumable-by-chunk in **~30 minutes**. *(If you prefer not to create a token, Option 1 still runs cleanly unattended overnight or over ~90 min with polite pacing and checkpointing.)*
+- per report date: `$select=meld_datum_door_keuringsinstantie AS report_date, count(*) AS row_count`, `$where=<filter>`, `$group=meld_datum_door_keuringsinstantie`, `$limit=50000`
+- whole table: `$select=count(*) AS row_count`, `$where=<filter>`
+
+Counts on 2026-11-25: 23,556,297 inspections and 22,722,305 defect rows up to 2026-11-24, 10,841,737 passenger cars, 17,071,503 fuel rows, 1,002 defect codes.
+
+### 9.2 Size and time
+
+Expected raw size is about 1.6 to 2.0 GB. The pull takes about 45 to 75 minutes with three tables read at the same time and no app token. The measured numbers are written to `data/DATA_VERSION.md` when the pull ends.
+
+RDW refreshes the tables between about 07:30 and 10:30 local time. The pull runs outside that window and stops with an error if a refresh happens while it runs. RDW also removes the reports of vehicles that left the register every day, so the same queries return slightly fewer rows on a later date. The shared files are the reference.
 
 ### 9.3 Decisions Deliberately Left for Later Stages (Reversible in Code)
 
@@ -305,8 +353,10 @@ Estimates use empirical `zstd` Parquet bytes/row multiplied by a **1.35× safety
 
 ---
 
-## 11. Decisions Needed From You Before Phase 1 Starts
+## 11. Decisions (2026-11-25)
 
-1. **Pull scope:** Approve **Option 1 (Full ~35-month `2024-01`–`2026-11` history, ~1.75 GB raw, ~3.88 GB total `data/`, enables prior-APK defect history for all cars)**, Option 2 (24m), or Option 3 (12m)?
-2. **Socrata App Token:** Do you want to create a free RDW/Socrata App Token and put `RDW_APP_TOKEN=...` in `.env` (cuts Option 1 pull time from **~85–95 min** down to **~28–35 min**), or run unattended without a token?
-3. **Primary target definition:** Confirm **T4 (`has_mandatory_defect` — mandatory numeric APK defects only, 41.2% base rate)** as primary target (with T2 all genuine defects excl. `OP*` at 50.1%, T3 numeric+`RA*` at 44.5%, and T5 excl. tire-pressure `210` at 37.3% all retained in the handoff file for sensitivity checks) — or would you rather make **T2** or **T3** the primary target?
+1. **Scope.** Pull everything RDW holds for APK light vehicles (Section 9.1). Approved by Shashank.
+2. **Method.** One standalone Python run without an app token. A token is only needed if RDW starts throttling.
+3. **Target.** Left open until modelling. The handoff file keeps the defect counts per code family, so T1 to T6 can all be built. Phase 1 reports the class balance for each.
+4. **Location.** The repo lives in `~/Documents/bdma-group12-rdw-apk`.
+5. **GitHub.** Push once this corrected plan is committed.
