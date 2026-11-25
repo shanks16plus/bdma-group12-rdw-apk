@@ -281,6 +281,21 @@ COLUMN_NOTES = {
 }
 
 
+# Where the group and the graders find the data and the code.
+DATA_SHARE_LINK = "https://drive.google.com/drive/folders/1FpiOfiIiIjKbIljoQogaB4HOOW_vEAjz"
+CODE_REPOSITORY = "https://github.com/shanks16plus/bdma-group12-rdw-apk"
+
+# A starting set of features for the modelling stage. All of them are known before the inspection.
+DEFAULT_NUMERIC_FEATURES = [
+    "vehicle_age_years", "catalogusprijs", "massa_ledig_voertuig", "cilinderinhoud", "nettomaximumvermogen",
+    "aantal_zitplaatsen", "wielbasis", "co2_uitstoot_gecombineerd", "is_imported", "report_month",
+    "days_since_previous_inspection", "previous_has_reject_point", "previous_reject_codes", "previous_advice_codes",
+]
+DEFAULT_CATEGORICAL_FEATURES = ["merk", "inrichting", "fuel_group", "zuinigheidsclassificatie", "uitlaatemissieniveau"]
+# A category seen in fewer than this share of the training rows is grouped into "other".
+RARE_CATEGORY_SHARE = 0.005
+
+
 # =============================================================================
 # 1. Data pull and join (Role 1)
 # =============================================================================
@@ -1506,6 +1521,19 @@ def write_handoff(summary, docs_dir):
         "in a model for those cars |",
         "| Fields missing for well under 1% of rows | No pattern looked for (treated as MCAR) | Median or most "
         "frequent value |", "",
+        "## Ready-made step for missing values and encoding", "",
+        "`build_preprocessor()` in `part_b_analysis.py` does the above in one step that goes in front of any model.",
+        "It is fitted on the training rows only, so nothing leaks. Change the feature lists or the step as you like.", "",
+        "```python",
+        "from sklearn.linear_model import LogisticRegression",
+        "from sklearn.pipeline import Pipeline",
+        "",
+        "features = DEFAULT_NUMERIC_FEATURES + DEFAULT_CATEGORICAL_FEATURES",
+        "model = Pipeline([(\"prepare\", build_preprocessor()), (\"model\", LogisticRegression(max_iter=1000))])",
+        "model.fit(train[features], train[\"has_reject_point\"])",
+        "```", "",
+        "`train` is the training part of the clean file. `DEFAULT_NUMERIC_FEATURES` and `DEFAULT_CATEGORICAL_FEATURES`",
+        "are a starting set of features at the top of the code. Add or drop features there.", "",
         "## Encoding", "",
         "- Nominal: `merk`, `inrichting`, `eerste_kleur`, `fuel_group`, `brandstof_omschrijving`. One-hot encode.",
         "  `merk` has a long tail, so group rare brands into \"other\" inside the pipeline.",
@@ -1533,6 +1561,213 @@ def write_handoff(summary, docs_dir):
     (docs_dir / "HANDOFF.md").write_text("\n".join(lines) + "\n")
 
 
+
+# 2b. Handling missing values and encoding (Role 1 prepares it, the models in Section 4 use it).
+# The clean file keeps missing values as they are. Filling them in needs numbers that are learned
+# from the data (a median, the list of brands). If those were learned from all rows, the test rows
+# would leak into training. So the handling is written here as one step that is put in front of a
+# model and is fitted on the training rows only.
+
+
+def as_numbers(frame):
+    """True/False and whole-number columns become decimal numbers, so the imputer can read them."""
+    return frame.astype("float64")
+
+
+def build_preprocessor(numeric_features=None, categorical_features=None):
+    """The missing-value and encoding step for any model.
+
+    Numbers: a missing value is replaced by the median of the training rows, and a 0/1 column is
+    added that says the value was missing (for the catalogue price that flag marks old cars, for the
+    previous-inspection columns it marks cars without an earlier inspection in the data). Then the
+    numbers are put on one scale, which logistic regression and k-nearest neighbours need.
+    Categories: a missing value becomes its own category "missing", rare categories are grouped,
+    and each category becomes a 0/1 column (one-hot encoding)."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.impute import SimpleImputer
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
+    numeric_features = DEFAULT_NUMERIC_FEATURES if numeric_features is None else numeric_features
+    categorical_features = DEFAULT_CATEGORICAL_FEATURES if categorical_features is None else categorical_features
+    numbers = Pipeline([
+        ("as_numbers", FunctionTransformer(as_numbers, feature_names_out="one-to-one")),
+        ("fill_with_median", SimpleImputer(strategy="median", add_indicator=True)),
+        ("same_scale", StandardScaler()),
+    ])
+    categories = Pipeline([
+        ("fill_with_label", SimpleImputer(strategy="constant", fill_value="missing")),
+        ("one_hot", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=RARE_CATEGORY_SHARE,
+                                  sparse_output=False)),
+    ])
+    return ColumnTransformer([("numbers", numbers, numeric_features), ("categories", categories, categorical_features)],
+                             verbose_feature_names_out=False)
+
+
+def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_DIR, docs_dir=PROJECT_DIR):
+    """RESULTS_SUMMARY.md: the facts and numbers for the report, per report section, as bullets.
+    Every number is read from the tables the code wrote or counted here from the clean file."""
+    clean = f"read_parquet({sql_path(processed_dir / CLEAN_FILE_NAME)})"
+    con = duckdb.connect()
+    con.execute(f"SET threads = {DUCKDB_THREADS}")
+
+    def row(sql):
+        return con.execute(sql).fetchall()[0]
+
+    manifest = json.loads((RAW_DIR / "_pull_manifest.json").read_text())
+    pulled = {t["table"]: t for t in manifest["tables"]}
+    funnel = pd.read_csv(tables_dir / "data_funnel.csv")
+    cleaning = pd.read_csv(tables_dir / "cleaning_log.csv")
+    balance = pd.read_csv(tables_dir / "clean_class_balance.csv", dtype={"report_year": str})
+    missing = pd.read_csv(tables_dir / "missing_values.csv").set_index("column")
+    dictionary = pd.read_csv(tables_dir / "data_dictionary.csv")
+    overall = balance[balance.report_year == "all years"].iloc[0]
+    removed = cleaning[cleaning.action == "remove rows"]
+    changed = cleaning[cleaning.action == "change values"]
+    raw_reports = int(funnel.rows_left.iloc[0])
+    car_reports = int(funnel.rows_left.iloc[1])
+    rows, cars, brands, models = row(f"SELECT count(*), count(DISTINCT kenteken), count(DISTINCT merk), "
+                                     f"count(DISTINCT handelsbenaming) FROM {clean}")
+    age_low, age_q1, age_median, age_q3, age_high = row(
+        f"SELECT min(vehicle_age_years), quantile_cont(vehicle_age_years, 0.25), median(vehicle_age_years), "
+        f"quantile_cont(vehicle_age_years, 0.75), max(vehicle_age_years) FROM {clean}")
+    young, imported, with_history = row(
+        f"SELECT round(100.0 * avg((vehicle_age_years < 3)::INTEGER), 2), round(100.0 * avg(is_imported::INTEGER), 1), "
+        f"round(100.0 * avg(has_previous_inspection::INTEGER), 1) FROM {clean}")
+    top_brands = con.execute(f"SELECT merk, round(100.0 * count(*) / {rows}, 1) FROM {clean} GROUP BY merk "
+                             f"ORDER BY count(*) DESC LIMIT 5").fetchall()
+    fuels = con.execute(f"SELECT fuel_group, round(100.0 * count(*) / {rows}, 1), round(100.0 * avg(has_reject_point), 1) "
+                        f"FROM {clean} GROUP BY fuel_group ORDER BY count(*) DESC").fetchall()
+    by_age = con.execute(f"""
+        SELECT CASE WHEN vehicle_age_years < 5 THEN '1. under 5 years' WHEN vehicle_age_years < 10 THEN '2. 5 to 10 years'
+                    WHEN vehicle_age_years < 15 THEN '3. 10 to 15 years' WHEN vehicle_age_years < 20 THEN '4. 15 to 20 years'
+                    ELSE '5. 20 years and older' END AS age_group,
+               round(100.0 * count(*) / {rows}, 1), round(100.0 * avg(has_reject_point), 1)
+        FROM {clean} GROUP BY 1 ORDER BY 1""").fetchall()
+    weekend = row(f"SELECT count(*) FROM {clean} WHERE report_weekday >= 6")[0]
+    con.close()
+    in_file = dictionary[dictionary.in_clean_file == "yes"]
+    leakage = [field for field, reason in VEHICLE_FIELDS_NOT_CARRIED.items()
+               if not reason.startswith(("duplicate", "constant", "web link"))]
+    examples = [r for field in ("lengte", "catalogusprijs", "aantal_cilinders")
+                for r in changed.itertuples() if r.rule.startswith(field + ":")][:3]
+
+    def share(column, group="all cars"):
+        return missing.loc[column, group]
+
+    years = balance[balance.report_year != "all years"]
+    lines = [
+        "# RESULTS_SUMMARY", "",
+        "Facts and numbers for the report, per report section. Bullets, not finished text: write the report in",
+        "your own words. Written by `write_results_summary()` in `part_b_analysis.py`, so every number here is",
+        "read from the tables in `outputs/tables/` or counted from the clean file.", "",
+        f"- Data link for the top of the report: {DATA_SHARE_LINK}",
+        f"- Code: {CODE_REPOSITORY}",
+        f"- Data pulled from RDW on {manifest['pull_started_utc'][:10]}. RDW changes its data every day, so the shared",
+        "  files are the reference, not a new pull.", "",
+        "## Section 1. Data selection (Role 5)", "",
+        "- Source: RDW open data (the Dutch vehicle authority), https://opendata.rdw.nl, licence CC0 (public domain).",
+        "- Five tables, pulled through the API and joined by us. Nothing was downloaded ready-made.",
+        f"  - Meldingen Keuringsinstantie `sgfe-77wx`, inspection reports: {pulled['inspections']['rows_on_disk']:,} rows "
+        "(APK for light vehicles only)",
+        f"  - Geconstateerde Gebreken `a34c-vvps`, defects found: {pulled['defects']['rows_on_disk']:,} rows",
+        f"  - Gebreken `hx2c-gt7k`, description of each defect code: {pulled['defect_lookup']['rows_on_disk']:,} rows",
+        f"  - Gekentekende voertuigen `m9d7-ebf2`, vehicle register: {pulled['vehicles']['rows_on_disk']:,} passenger cars",
+        f"  - Gekentekende voertuigen brandstof `8ys7-d773`, fuel: {pulled['fuel']['rows_on_disk']:,} rows",
+        "- Why these: the inspection table gives the unit of observation, the defect table gives the target, the",
+        "  vehicle and fuel tables give the features. Fuel type is not in the vehicle table, hence the fifth table.",
+        "- Unit of observation: one periodic APK inspection of one passenger car.",
+        "- Target: whether at least one defect was recorded at that inspection. Five variants are kept (see Section 3",
+        "  and `HANDOFF.md`). Positive class = a defect was found.",
+        f"- Size after cleaning: {rows:,} inspections of {cars:,} cars, {len(in_file)} columns, "
+        f"report dates {overall['first_date']} to {overall['last_date']}.",
+        "- Rich enough for real preparation: five tables to join, a target that had to be built from defect codes,",
+        "  missing values with a clear pattern, repeated reports of the same inspection to remove.",
+        "- Existing analyses: the data pipeline used none. It rests on RDW's API metadata only (see `SOURCES.md`).",
+        "  Anyone in the group who looked at a notebook or article must add it there, the assignment requires it.", "",
+        "## Section 2. Data description (Role 5)", "",
+        "- What a row is: one inspection report sent to RDW by an APK garage, with the car's plate, the date and time,",
+        "  and what was found.",
+        f"- Main variable groups ({len(in_file)} columns, all described in `outputs/tables/data_dictionary.csv`):",
+        "  - inspection: date, month, weekday",
+        "  - outcome: defect counts per family (reject point, repair advice, advisory, remark), formal rejection",
+        "  - car: brand, model, body type, age, mass, engine size, power, seats, colour, list price, purchase tax",
+        "  - fuel and emissions: fuel group, CO2, Euro standard, energy label",
+        "  - history: the result of the same car's previous inspection",
+        f"- Cars: {brands:,} brands and {models:,} model names. The five largest brands: "
+        + ", ".join(f"{name} {pct}%" for name, pct in top_brands) + ".",
+        f"- Age at inspection: median {age_median:.1f} years, middle half {age_q1:.1f} to {age_q3:.1f}, "
+        f"oldest {age_high:.0f} years.",
+        "- Fuel (share of inspections, share with a reject point): "
+        + ", ".join(f"{name} {pct}% ({rate}%)" for name, pct, rate in fuels) + ".",
+        f"- {imported}% of inspections are of cars first registered abroad. {with_history}% have an earlier inspection "
+        "of the same car in the data.",
+        f"- Class balance: {overall['pct_has_reject_point']}% of inspections have at least one reject point, "
+        f"{overall['pct_has_any_record']}% have any record, {overall['pct_is_rejected']}% end in a formal rejection.",
+        "  Per year (reject point): " + ", ".join(f"{r.report_year} {r.pct_has_reject_point}%" for r in years.itertuples()) + ".",
+        "- Stakeholder in our plan: an APK garage chain that wants to know, when a car is booked, whether repair work",
+        "  is likely, to plan mechanic time and parts. (Role 3 owns the objective, check the wording with them.)",
+        "- Limitations and biases:",
+        "  - Survivorship. RDW keeps inspection reports only for cars still in the register, and removes old reports",
+        "    every day. Older inspections therefore miss cars that have since left the register. Evidence and numbers",
+        "    are in `DATA_PLAN.md`, Section 0.",
+        f"  - Young cars are missing. A first APK is only due after some years. Only {young}% of inspections are of",
+        "    cars under 3 years old, so the model says nothing about new cars.",
+        "  - The vehicle table shows each car as it is today, not on the inspection date. "
+        f"{len(leakage)} fields that an inspection sets or that change afterwards were left out to avoid leakage "
+        "(owner date, export flag, odometer judgement, insurance, recall, current APK expiry).",
+        "  - No garage and no mileage. The inspecting garage is not in the open data, and garages that inspect also",
+        "    repair, which may influence what gets recorded. The odometer reading is not published.",
+        f"  - Three years only: {overall['first_date']} to {overall['last_date']}. RDW's archive does not go further back.",
+        f"  - The list price is missing for {share('catalogusprijs')}% of inspections, almost all of them old cars "
+        f"({share('catalogusprijs', 'age over 20 years')}% missing over 20 years, "
+        f"{share('catalogusprijs', 'age 0 to 10 years')}% up to 10 years).",
+        f"  - Reports carry working days only: {weekend:,} of the {rows:,} fall on a Saturday or Sunday.",
+        "  - What counts as a defect is partly the inspector's judgement, and a small item such as tyre pressure",
+        f"    counts the same as a serious one ({overall['pct_has_reject_point_excl_210']}% have a reject point when",
+        "    tyre pressure is not counted).",
+        "- Data dictionary for the appendix: take the rows of `outputs/tables/data_dictionary.csv` for the variables",
+        "  the models use.", "",
+        "## Section 3. Objective and prediction goal (Role 3)", "",
+        "- To be written by Role 3. Useful numbers: the class balance above. For the cost of errors, a false",
+        "  negative is a car that needs repair without a planned slot, a false positive is a reserved slot not used.", "",
+        "## Section 4. Data preparation and descriptive analysis (Role 1)", "",
+        "- Pipeline: raw tables (never changed) -> join -> cleaning -> clean file. One script, run in order.",
+        f"- Join: {raw_reports:,} inspection reports of light vehicles, of which {car_reports:,} belong to a passenger car "
+        f"({100 * car_reports / raw_reports:.1f}%). Defects are matched on plate, date and time. Fuel rows are folded to "
+        "one row per car so the join cannot multiply inspections.",
+        "- Rows removed in cleaning, in this order:",
+    ]
+    lines += [f"  - {r.rule}: {int(r.affected):,} removed, {int(r.rows_after):,} left. {r.note}" for r in removed.itertuples()]
+    lines += [
+        "- Duplicates: checked by exact match on plate, date and time. None found.",
+        f"- Values corrected: {len(changed)} rules set impossible values to missing while keeping the row, for example "
+        + "; ".join(f"{r.rule} ({int(r.affected):,} values)" for r in examples) + ".",
+        f"- Columns left out: {int((cleaning.action == 'leave out column').sum())} that are empty or constant for "
+        f"passenger cars, {len(VEHICLE_FIELDS_NOT_CARRIED)} that would leak or carry no information.",
+        "- Missing values: left missing in the clean file, with the reason looked at per column "
+        "(`outputs/tables/missing_values.csv`). Filling them in happens in `build_preprocessor()`, fitted on the "
+        "training rows only: median plus a missing flag for numbers, an own category for text.",
+        f"  - List price: {share('catalogusprijs', 'age 0 to 10 years')}% / {share('catalogusprijs', 'age 10 to 20 years')}% / "
+        f"{share('catalogusprijs', 'age over 20 years')}% missing for cars up to 10, 10 to 20 and over 20 years. "
+        "Depends on age, which we observe (MAR), so dropping rows would bias the data towards new cars.",
+        f"  - Engine size: {share('cilinderinhoud', 'electric')}% missing for electric cars, "
+        f"{share('cilinderinhoud', 'not electric')}% for the others. Missing by construction.",
+        "- Outliers: IQR fences per variable in `outputs/tables/outlier_summary.csv`. Extreme but possible values "
+        "are kept, capping is left to the model pipeline.",
+        "- Descriptive results (reject-point rate by age):",
+    ]
+    lines += [f"  - {name[3:]}: {pct}% of inspections, {rate}% with a reject point" for name, pct, rate in by_age]
+    lines += [
+        "- Charts for this section are still to be made.", "",
+        "## Section 5. Modelling (Role 2)", "",
+        "- To be written by Role 2. Start from `HANDOFF.md`.", "",
+        "## Section 6. Insights and recommendations (Role 3)", "",
+        "- To be written by Role 3. The data limitations above belong here as well.", "",
+    ]
+    (docs_dir / "RESULTS_SUMMARY.md").write_text("\n".join(lines) + "\n")
+    log("summary: RESULTS_SUMMARY.md written")
+
+
 # =============================================================================
 # 3. Descriptive analysis (Role 1)
 # =============================================================================
@@ -1554,6 +1789,7 @@ def main():
     parser.add_argument("--smoke-test", action="store_true", help="tiny test download into data/raw_smoke_test")
     parser.add_argument("--join", action="store_true", help="rebuild the joined table from data/raw")
     parser.add_argument("--clean", action="store_true", help="rebuild the clean file from the joined table")
+    parser.add_argument("--summary", action="store_true", help="rewrite RESULTS_SUMMARY.md from the tables")
     arguments = parser.parse_args()
     if arguments.smoke_test:
         pull_raw_layer(raw_dir=DATA_DIR / "raw_smoke_test", smoke_test=True)
@@ -1571,6 +1807,8 @@ def main():
         summary = build_clean_file()
         print(f"\nclean file: {summary['rows']:,} rows, {summary['columns']} columns, {summary['megabytes']} MB")
         print(summary["balance"].to_string(index=False))
+    if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.clean or arguments.summary:
+        write_results_summary()
 
 
 if __name__ == "__main__":

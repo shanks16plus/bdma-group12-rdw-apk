@@ -97,6 +97,23 @@ by age and for electric cars. The main patterns, and a sensible default per grou
 | WLTP and electric fields (`emissie_co2_gecombineerd_wltp` and similar) | Exist for newer cars or cars with a plug only: 89.25% empty overall | Leave out, or use only in a model for those cars |
 | Fields missing for well under 1% of rows | No pattern looked for (treated as MCAR) | Median or most frequent value |
 
+## Ready-made step for missing values and encoding
+
+`build_preprocessor()` in `part_b_analysis.py` does the above in one step that goes in front of any model.
+It is fitted on the training rows only, so nothing leaks. Change the feature lists or the step as you like.
+
+```python
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+
+features = DEFAULT_NUMERIC_FEATURES + DEFAULT_CATEGORICAL_FEATURES
+model = Pipeline([("prepare", build_preprocessor()), ("model", LogisticRegression(max_iter=1000))])
+model.fit(train[features], train["has_reject_point"])
+```
+
+`train` is the training part of the clean file. `DEFAULT_NUMERIC_FEATURES` and `DEFAULT_CATEGORICAL_FEATURES`
+are a starting set of features at the top of the code. Add or drop features there.
+
 ## Encoding
 
 - Nominal: `merk`, `inrichting`, `eerste_kleur`, `fuel_group`, `brandstof_omschrijving`. One-hot encode.
