@@ -90,8 +90,8 @@ ARCHIVE_COMPLETE_FROM = "2023-11-27"
 # not as a new periodic inspection. The gap table written by the join shows why.
 RETEST_WINDOW_DAYS = 60
 JOIN_CHUNKS = 48              # the wide join runs in plate ranges so it never fills memory
-DUCKDB_MEMORY_LIMIT = "5GB"
-DUCKDB_THREADS = 4
+DUCKDB_MEMORY_LIMIT = "6GB"
+DUCKDB_THREADS = 3
 
 # Leakage rules. The vehicle table shows every car as it is TODAY, not as it was on the
 # inspection date. Fields that an inspection sets, or that can change afterwards, would
@@ -567,6 +567,7 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
     con.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
     con.execute(f"SET threads = {DUCKDB_THREADS}")
     con.execute(f"SET temp_directory = {sql_path(work_dir / 'tmp')}")
+    con.execute("SET preserve_insertion_order = false")  # lets DuckDB use less memory
 
     def raw(table):
         return f"read_parquet({sql_path(raw_dir / table / '*.parquet')})"
@@ -618,19 +619,22 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
     # the code itself: AC = advisory (wear close to the limit), RA = repair advice
     # (warning lights, leaks), OP = remark (not a defect). Every other code is a reject
     # point, which must be repaired before the car can pass.
+    # Report date and time are compared as numbers (20261119 and 949), the way RDW
+    # stores them, so a different way of writing the time can never break the match.
     con.execute(f"""
         CREATE TABLE defect_counts AS
         SELECT kenteken,
-               meld_datum_door_keuringsinstantie AS report_date_text,
-               lpad(meld_tijd_door_keuringsinstantie, 4, '0') AS report_time,
-               count(*) AS defect_rows,
+               CAST(meld_datum_door_keuringsinstantie AS INTEGER) AS report_day,
+               CAST(meld_tijd_door_keuringsinstantie AS INTEGER) AS report_minute,
+               count(*)::INTEGER AS defect_rows,
                sum(items)::INTEGER AS defect_items,
-               count(*) FILTER (WHERE family = 'reject') AS reject_codes,
+               (count(*) FILTER (WHERE family = 'reject'))::INTEGER AS reject_codes,
                coalesce(sum(items) FILTER (WHERE family = 'reject'), 0)::INTEGER AS reject_items,
-               count(*) FILTER (WHERE family = 'reject' AND gebrek_identificatie <> '210') AS reject_codes_excl_210,
-               count(*) FILTER (WHERE family = 'repair_advice') AS repair_advice_codes,
-               count(*) FILTER (WHERE family = 'advisory') AS advisory_codes,
-               count(*) FILTER (WHERE family = 'remark') AS remark_codes
+               (count(*) FILTER (WHERE family = 'reject' AND gebrek_identificatie <> '210'))::INTEGER
+                   AS reject_codes_excl_210,
+               (count(*) FILTER (WHERE family = 'repair_advice'))::INTEGER AS repair_advice_codes,
+               (count(*) FILTER (WHERE family = 'advisory'))::INTEGER AS advisory_codes,
+               (count(*) FILTER (WHERE family = 'remark'))::INTEGER AS remark_codes
         FROM (SELECT *,
                      CAST(aantal_gebreken_geconstateerd AS INTEGER) AS items,
                      CASE WHEN gebrek_identificatie LIKE 'AC%' THEN 'advisory'
@@ -640,83 +644,107 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
               FROM {raw('defects')})
         GROUP BY ALL""")
 
-    # --- Inspections of passenger cars, with the defect counts, the target variants and
-    # the position of each report in the car's own history. Nothing is deleted here:
-    # doubtful rows get a flag, and the modelling stage decides what to keep.
-    # The report time is padded to four digits on both tables ('949' -> '0949'),
-    # because the join only matches when both sides are written the same way.
-    con.execute(f"""
-        CREATE TABLE inspection_rows AS
-        WITH reports AS (
-            SELECT i.kenteken,
-                   strptime(i.meld_datum_door_keuringsinstantie, '%Y%m%d')::DATE AS report_date,
-                   lpad(i.meld_tijd_door_keuringsinstantie, 4, '0') AS report_time,
-                   coalesce(i.vervaldatum_keuring = '0', FALSE) AS is_rejected,
-                   try_strptime(nullif(i.vervaldatum_keuring, '0'), '%Y%m%d')::DATE AS apk_valid_until,
-                   coalesce(d.defect_rows, 0) AS defect_rows,
-                   coalesce(d.defect_items, 0) AS defect_items,
-                   coalesce(d.reject_codes, 0) AS reject_codes,
-                   coalesce(d.reject_items, 0) AS reject_items,
-                   coalesce(d.reject_codes_excl_210, 0) AS reject_codes_excl_210,
-                   coalesce(d.repair_advice_codes, 0) AS repair_advice_codes,
-                   coalesce(d.advisory_codes, 0) AS advisory_codes,
-                   coalesce(d.remark_codes, 0) AS remark_codes
-            FROM {raw('inspections')} i
-            LEFT JOIN defect_counts d
-                   ON d.kenteken = i.kenteken
-                  AND d.report_date_text = i.meld_datum_door_keuringsinstantie
-                  AND d.report_time = lpad(i.meld_tijd_door_keuringsinstantie, 4, '0')
-            WHERE i.kenteken IN (SELECT kenteken FROM car_plates)
-        ), sequenced AS (
-            SELECT *,
-                   (defect_rows > 0)::TINYINT AS has_any_record,
-                   (reject_codes + repair_advice_codes + advisory_codes > 0)::TINYINT AS has_defect_or_advice,
-                   (reject_codes + repair_advice_codes > 0)::TINYINT AS has_reject_or_repair_advice,
-                   (reject_codes > 0)::TINYINT AS has_reject_point,
-                   (reject_codes_excl_210 > 0)::TINYINT AS has_reject_point_excl_210,
-                   row_number() OVER car AS inspection_number,
-                   date_diff('day', lag(report_date) OVER car, report_date) AS days_since_previous_inspection,
-                   lag(is_rejected) OVER car AS previous_inspection_rejected,
-                   lag(reject_codes > 0) OVER car AS previous_inspection_had_reject_point,
-                   lag(repair_advice_codes + advisory_codes > 0) OVER car AS previous_inspection_had_advice,
-                   count(*) OVER (PARTITION BY kenteken, report_date, report_time) > 1 AS has_duplicate_key,
-                   row_number() OVER (PARTITION BY kenteken, report_date ORDER BY report_time) = 1 AS is_first_report_of_day,
-                   row_number() OVER (PARTITION BY kenteken, year(report_date)
-                                      ORDER BY report_date, report_time) = 1 AS is_first_report_in_calendar_year,
-                   report_date < DATE '{ARCHIVE_COMPLETE_FROM}' AS is_archive_remnant
-            FROM reports
-            WINDOW car AS (PARTITION BY kenteken ORDER BY report_date, report_time)
-        )
-        SELECT *,
-               coalesce(previous_inspection_rejected AND days_since_previous_inspection <= {RETEST_WINDOW_DAYS},
-                        FALSE) AS is_retest_after_rejection
-        FROM sequenced
-        ORDER BY kenteken, report_date, report_time""")
+    # --- Inspection reports of passenger cars: the key fields and the outcome field.
+    report_keys = f"""SELECT kenteken,
+                             CAST(meld_datum_door_keuringsinstantie AS INTEGER) AS report_day,
+                             CAST(meld_tijd_door_keuringsinstantie AS INTEGER) AS report_minute,
+                             vervaldatum_keuring
+                      FROM {raw('inspections')}"""
+    con.execute(f"CREATE TABLE reports AS SELECT * FROM ({report_keys}) WHERE kenteken IN (SELECT kenteken FROM car_plates)")
     raw_reports = one(f"SELECT count(*) FROM {raw('inspections')}")
-    car_reports = one("SELECT count(*) FROM inspection_rows")
-    orphan_defect_keys = one(f"""
-        SELECT count(*) FROM defect_counts d
-        WHERE NOT EXISTS (SELECT 1 FROM {raw('inspections')} i
-                          WHERE i.kenteken = d.kenteken
-                            AND i.meld_datum_door_keuringsinstantie = d.report_date_text
-                            AND lpad(i.meld_tijd_door_keuringsinstantie, 4, '0') = d.report_time)""")
+    car_reports = one("SELECT count(*) FROM reports")
+    matched_defect_keys = one(f"""
+        SELECT count(*) FROM (
+            SELECT DISTINCT kenteken, report_day, report_minute FROM ({report_keys}) i
+            WHERE EXISTS (SELECT 1 FROM defect_counts d
+                          WHERE d.kenteken = i.kenteken AND d.report_day = i.report_day
+                            AND d.report_minute = i.report_minute))""")
+    orphan_defect_keys = one("SELECT count(*) FROM defect_counts") - matched_defect_keys
     log(f"join: {car_reports:,} of {raw_reports:,} reports belong to a passenger car, "
         f"{orphan_defect_keys:,} defect keys have no inspection report, {(time.time() - started) / 60:.1f} min")
+
+    # --- From here the work runs in plate ranges of equal size, so memory use stays small
+    # however large the tables are. A car's reports always fall in the same range.
+    upper_bounds = [row[0] for row in con.execute(f"""
+        SELECT max(kenteken) FROM (
+            SELECT kenteken, ntile({JOIN_CHUNKS}) OVER (ORDER BY kenteken) AS chunk
+            FROM (SELECT DISTINCT kenteken FROM reports))
+        GROUP BY chunk ORDER BY 1""").fetchall()]
+    for bound in upper_bounds:
+        if not re.fullmatch(r"[0-9A-Z]+", bound):
+            raise RuntimeError(f"join: unexpected plate {bound!r}")
+    plate_ranges = list(zip([""] + upper_bounds[:-1], upper_bounds))
+
+    def in_range(alias, lower, upper):
+        return f"{alias}.kenteken > '{lower}' AND {alias}.kenteken <= '{upper}'"
+
+    # --- Each report gets its defect counts, the target variants and its position in the
+    # car's own history. Nothing is deleted here: doubtful rows get a flag, and the
+    # modelling stage decides what to keep.
+    for number, (lower, upper) in enumerate(plate_ranges):
+        select = f"""
+            WITH joined AS (
+                SELECT r.kenteken, r.report_day, r.report_minute,
+                       try_strptime(CAST(r.report_day AS VARCHAR), '%Y%m%d')::DATE AS report_date,
+                       lpad(CAST(r.report_minute AS VARCHAR), 4, '0') AS report_time,
+                       coalesce(r.vervaldatum_keuring = '0', FALSE) AS is_rejected,
+                       try_strptime(nullif(r.vervaldatum_keuring, '0'), '%Y%m%d')::DATE AS apk_valid_until,
+                       coalesce(d.defect_rows, 0) AS defect_rows,
+                       coalesce(d.defect_items, 0) AS defect_items,
+                       coalesce(d.reject_codes, 0) AS reject_codes,
+                       coalesce(d.reject_items, 0) AS reject_items,
+                       coalesce(d.reject_codes_excl_210, 0) AS reject_codes_excl_210,
+                       coalesce(d.repair_advice_codes, 0) AS repair_advice_codes,
+                       coalesce(d.advisory_codes, 0) AS advisory_codes,
+                       coalesce(d.remark_codes, 0) AS remark_codes
+                FROM reports r
+                LEFT JOIN (SELECT * FROM defect_counts d WHERE {in_range('d', lower, upper)}) d
+                       ON d.kenteken = r.kenteken AND d.report_day = r.report_day
+                      AND d.report_minute = r.report_minute
+                WHERE {in_range('r', lower, upper)}
+            ), sequenced AS (
+                SELECT * EXCLUDE (report_day, report_minute),
+                       (defect_rows > 0)::TINYINT AS has_any_record,
+                       (reject_codes + repair_advice_codes + advisory_codes > 0)::TINYINT AS has_defect_or_advice,
+                       (reject_codes + repair_advice_codes > 0)::TINYINT AS has_reject_or_repair_advice,
+                       (reject_codes > 0)::TINYINT AS has_reject_point,
+                       (reject_codes_excl_210 > 0)::TINYINT AS has_reject_point_excl_210,
+                       row_number() OVER car AS inspection_number,
+                       date_diff('day', lag(report_date) OVER car, report_date) AS days_since_previous_inspection,
+                       lag(is_rejected) OVER car AS previous_inspection_rejected,
+                       lag(reject_codes > 0) OVER car AS previous_inspection_had_reject_point,
+                       lag(repair_advice_codes + advisory_codes > 0) OVER car AS previous_inspection_had_advice,
+                       coalesce((lag(report_day) OVER car = report_day AND lag(report_minute) OVER car = report_minute)
+                             OR (lead(report_day) OVER car = report_day AND lead(report_minute) OVER car = report_minute),
+                                FALSE) AS has_duplicate_key,
+                       (lag(report_day) OVER car) IS DISTINCT FROM report_day AS is_first_report_of_day,
+                       (lag(report_day) OVER car // 10000) IS DISTINCT FROM (report_day // 10000)
+                           AS is_first_report_in_calendar_year,
+                       report_date < DATE '{ARCHIVE_COMPLETE_FROM}' AS is_archive_remnant
+                FROM joined
+                WINDOW car AS (PARTITION BY kenteken ORDER BY report_day, report_minute)
+            )
+            SELECT *,
+                   coalesce(previous_inspection_rejected AND days_since_previous_inspection <= {RETEST_WINDOW_DAYS},
+                            FALSE) AS is_retest_after_rejection
+            FROM sequenced
+            ORDER BY kenteken, report_date, report_time"""
+        con.execute(("CREATE TABLE inspection_rows AS " if number == 0 else "INSERT INTO inspection_rows ") + select)
+        if (number + 1) % 4 == 0 or number + 1 == len(plate_ranges):
+            log(f"join: history {number + 1}/{len(plate_ranges)} plate ranges")
+    if one("SELECT count(*) FROM inspection_rows") != car_reports:
+        raise RuntimeError("join: the plate ranges did not cover every report")
+    log(f"join: report history and targets ready, {(time.time() - started) / 60:.1f} min")
 
     # --- The wide join, written in plate order into one Parquet file. Plate order keeps
     # the rows of one car together, which compresses the repeated car fields very well.
     vehicle_select = ", ".join(f"v.{f}" for f in carried_vehicle_fields)
     fuel_select = ", ".join(f"f.{f}" for f in ["fuel_rows", "fuel_types"] + fuel_fields)
     carried_sql = ", ".join(carried_vehicle_fields)
-    upper_bounds = [row[0] for row in con.execute(f"""
-        SELECT max(kenteken) FROM (
-            SELECT kenteken, ntile({JOIN_CHUNKS}) OVER (ORDER BY kenteken) AS chunk
-            FROM (SELECT DISTINCT kenteken FROM inspection_rows))
-        GROUP BY chunk ORDER BY 1""").fetchall()]
     out_path = processed_dir / "inspections_joined.parquet"
     temporary = out_path.with_name(out_path.name + ".tmp")
-    writer, lower, rows_written = None, "", 0
-    for upper in upper_bounds:
+    writer, rows_written = None, 0
+    for number, (lower, upper) in enumerate(plate_ranges):
         chunk = con.sql(f"""
             SELECT r.*,
                    date_diff('day', try_strptime(v.datum_eerste_toelating, '%Y%m%d')::DATE, r.report_date) / 365.25
@@ -724,18 +752,18 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
                    {vehicle_select},
                    {fuel_select}
             FROM inspection_rows r
-            JOIN (SELECT kenteken, {carried_sql} FROM {raw('vehicles')}
-                  WHERE kenteken > $lower AND kenteken <= $upper) v ON v.kenteken = r.kenteken
-            LEFT JOIN (SELECT * FROM fuel_per_car WHERE kenteken > $lower AND kenteken <= $upper) f
+            JOIN (SELECT kenteken, {carried_sql} FROM {raw('vehicles')} v
+                  WHERE {in_range('v', lower, upper)}) v ON v.kenteken = r.kenteken
+            LEFT JOIN (SELECT * FROM fuel_per_car f WHERE {in_range('f', lower, upper)}) f
                    ON f.kenteken = r.kenteken
-            WHERE r.kenteken > $lower AND r.kenteken <= $upper
-            ORDER BY r.kenteken, r.report_date, r.report_time""",
-            params={"lower": lower, "upper": upper}).to_arrow_table()
+            WHERE {in_range('r', lower, upper)}
+            ORDER BY r.kenteken, r.report_date, r.report_time""").to_arrow_table()
         if writer is None:
             writer = pq.ParquetWriter(temporary, chunk.schema, compression="zstd")
         writer.write_table(chunk, row_group_size=200_000)
         rows_written += chunk.num_rows
-        lower = upper
+        if (number + 1) % 2 == 0 or number + 1 == len(plate_ranges):
+            log(f"join: writing {number + 1}/{len(plate_ranges)} plate ranges, {rows_written:,} rows")
     writer.close()
     if rows_written != car_reports:
         raise RuntimeError(f"join: wrote {rows_written:,} rows, expected {car_reports:,}")

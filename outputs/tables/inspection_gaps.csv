@@ -1,0 +1,17 @@
+previous_report,days_since_previous_report,reports,pct_rejected,pct_has_reject_point
+previous report was a pass,0 same day,16306,0.68,65.96
+previous report was a pass,1 to 7 days,21640,0.79,54.7
+previous report was a pass,8 to 30 days,13299,1.0,28.58
+previous report was a pass,31 to 60 days,20129,0.88,17.47
+previous report was a pass,61 to 180 days,154463,0.8,20.61
+previous report was a pass,181 to 300 days,359537,1.55,30.19
+previous report was a pass,301 to 430 days (about a year),10084456,2.91,46.19
+previous report was a pass,over 430 days,1232610,1.76,32.21
+previous report was a rejection,0 same day,112715,1.71,53.4
+previous report was a rejection,1 to 7 days,221730,1.78,41.96
+previous report was a rejection,8 to 30 days,124185,3.15,44.05
+previous report was a rejection,31 to 60 days,19256,7.69,52.06
+previous report was a rejection,61 to 180 days,9539,10.85,51.66
+previous report was a rejection,181 to 300 days,1773,12.69,52.34
+previous report was a rejection,301 to 430 days (about a year),1089,14.14,51.06
+previous report was a rejection,over 430 days,821,14.49,53.96

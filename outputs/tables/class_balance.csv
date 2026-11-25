@@ -1,0 +1,6 @@
+report_year,inspections,pct_has_any_record,pct_has_defect_or_advice,pct_has_reject_or_repair_advice,pct_has_reject_point,pct_has_reject_point_excl_210,pct_is_rejected
+2023,501859,48.14,48.09,42.37,39.68,36.2,2.19
+2024,6525318,49.66,49.62,43.85,40.85,37.55,2.28
+2025,6902966,50.63,50.59,44.9,41.57,38.04,2.51
+2026,6514947,50.47,50.43,44.72,41.17,37.48,2.47
+all years,20445090,50.21,50.17,44.44,41.17,37.66,2.42

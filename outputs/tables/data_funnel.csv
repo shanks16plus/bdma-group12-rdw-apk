@@ -1,0 +1,8 @@
+step_number,step,rows_left,rows_removed
+1,APK light inspection reports in the raw layer,23556297,
+2,for a passenger car in the vehicle register,20975094,2581203
+3,in the complete archive (report date from 2023-11-27),20939282,35812
+4,without a duplicated report key,20939282,0
+5,first report of the car on that day,20810261,129021
+6,not a re-test within 60 days after a rejection,20445090,365171
+7,alternative last step: first report of the car in the calendar year,19955529,854732
