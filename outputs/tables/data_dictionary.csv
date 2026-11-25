@@ -1,0 +1,168 @@
+column,type,meaning,unit,role,source,pct_missing,in_clean_file
+kenteken,string,"Licence plate of the car. Identifies the car, not a feature",,key,RDW fuel table 8ys7-d773,0.0,yes
+report_date,date32[day],Date the inspection was reported to RDW,date,key,RDW inspection table sgfe-77wx,0.0,yes
+report_time,string,"Time of the report, four digits HHMM",HHMM,key,RDW inspection table sgfe-77wx,0.0,yes
+report_year,int16,Year of the report,year,candidate feature,derived in part_b_analysis.py,0.0,yes
+report_month,int8,"Month of the report, 1 to 12",,candidate feature,derived in part_b_analysis.py,0.0,yes
+report_weekday,int8,"Day of the week of the report, 1 is Monday",,candidate feature,derived in part_b_analysis.py,0.0,yes
+vehicle_age_years,double,"Age of the car at the inspection, from its first registration",years,candidate feature,derived in part_b_analysis.py,0.0,yes
+is_rejected,bool,Outcome. True when the car was formally rejected at this report,,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+apk_valid_until,date32[day],"Outcome. New APK expiry date given at this report, empty when rejected. Never a feature",date,"outcome of this inspection, never a feature",derived in part_b_analysis.py,2.42,yes
+has_any_record,int8,"Target variant. 1 when the report has any defect, advice or remark row",0/1,target variant,derived in part_b_analysis.py,0.0,yes
+has_defect_or_advice,int8,"Target variant. 1 when the report has a reject point, repair advice or advisory",0/1,target variant,derived in part_b_analysis.py,0.0,yes
+has_reject_or_repair_advice,int8,Target variant. 1 when the report has a reject point or repair advice,0/1,target variant,derived in part_b_analysis.py,0.0,yes
+has_reject_point,int8,Target variant. 1 when the report has at least one reject point (a defect that must be repaired to pass),0/1,target variant,derived in part_b_analysis.py,0.0,yes
+has_reject_point_excl_210,int8,"Target variant. As has_reject_point, not counting code 210 (tyre pressure)",0/1,target variant,derived in part_b_analysis.py,0.0,yes
+defect_rows,int32,"Number of different codes recorded at this report, all families",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+defect_items,int32,"Number of recorded items, all families (one code can be found on several parts)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+reject_codes,int32,Number of different reject-point codes at this report,count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+reject_items,int32,Number of reject-point items at this report,count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+reject_codes_excl_210,int32,"Number of different reject-point codes, not counting code 210",count,candidate feature,derived in part_b_analysis.py,0.0,yes
+repair_advice_codes,int32,"Number of repair-advice codes (RA, warning lights and leaks)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+advisory_codes,int32,"Number of advisory codes (AC, wear close to the limit)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+remark_codes,int32,"Number of remark codes (OP, not a defect)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
+inspection_number,int16,"Position of this inspection among the car's inspections in this file, 1 is the earliest",count,"history, known before the inspection",derived in part_b_analysis.py,0.0,yes
+has_previous_inspection,bool,True when the file holds an earlier inspection of the same car,,"history, known before the inspection",derived in part_b_analysis.py,0.0,yes
+days_since_previous_inspection,int64,Days since the car's previous inspection in this file,days,"history, known before the inspection",derived in part_b_analysis.py,41.97,yes
+previous_has_reject_point,int8,has_reject_point of the car's previous inspection,0/1,"history, known before the inspection",derived in part_b_analysis.py,41.97,yes
+previous_has_defect_or_advice,int8,has_defect_or_advice of the car's previous inspection,0/1,"history, known before the inspection",derived in part_b_analysis.py,41.97,yes
+previous_reject_codes,int32,reject_codes of the car's previous inspection,count,"history, known before the inspection",derived in part_b_analysis.py,41.97,yes
+previous_advice_codes,int32,Repair-advice plus advisory codes at the car's previous inspection,count,"history, known before the inspection",derived in part_b_analysis.py,41.97,yes
+previous_is_rejected,bool,True when the car's previous inspection started with a rejection,,"history, known before the inspection",derived in part_b_analysis.py,41.97,yes
+is_first_inspection_in_calendar_year,bool,True for the car's first inspection in that calendar year. Optional stricter filter,,"history, known before the inspection",derived in part_b_analysis.py,0.0,yes
+is_imported,bool,True when the car was first registered abroad and came to the Netherlands later,,candidate feature,derived in part_b_analysis.py,0.0,yes
+fuel_rows,int8,Number of fuel rows RDW holds for the car,count,candidate feature,derived in part_b_analysis.py,0.0,yes
+fuel_types,string,"All fuels of the car in alphabetical order, for example Benzine+Elektriciteit",,candidate feature,derived in part_b_analysis.py,0.0,yes
+fuel_group,string,"Fuel in six groups: petrol, diesel, electric, hybrid, gas, other",,candidate feature,derived in part_b_analysis.py,0.0,yes
+is_plug_in_hybrid,bool,True when RDW classes the car as a plug-in hybrid (OVC-HEV),,candidate feature,derived in part_b_analysis.py,0.0,yes
+merk,string,Brand,,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+handelsbenaming,string,Model name,,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+bruto_bpm,double,Purchase tax (BPM) charged when the car was new,euro,candidate feature,RDW vehicle table m9d7-ebf2,12.26,yes
+inrichting,string,"Body type, for example hatchback or stationwagen",,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+aantal_zitplaatsen,double,Number of seats,count,candidate feature,RDW vehicle table m9d7-ebf2,1.22,yes
+eerste_kleur,string,Main colour,,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+tweede_kleur,string,Second colour,,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+aantal_cilinders,double,Number of cylinders. Empty for electric cars,count,candidate feature,RDW vehicle table m9d7-ebf2,2.32,yes
+cilinderinhoud,double,Engine displacement. Empty for electric cars,cm3,candidate feature,RDW vehicle table m9d7-ebf2,2.87,yes
+massa_ledig_voertuig,double,Mass of the empty car,kg,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+toegestane_maximum_massa_voertuig,double,Permitted maximum mass of the loaded car,kg,candidate feature,RDW vehicle table m9d7-ebf2,0.29,yes
+massa_rijklaar,double,"Mass in running order, the empty mass plus 100 kg",kg,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+maximum_massa_trekken_ongeremd,double,Maximum mass of an unbraked trailer. Empty when towing is not approved,kg,candidate feature,RDW vehicle table m9d7-ebf2,19.13,yes
+maximum_trekken_massa_geremd,double,Maximum mass of a braked trailer. Empty when towing is not approved,kg,candidate feature,RDW vehicle table m9d7-ebf2,19.51,yes
+datum_eerste_toelating,date32[day],"Date of first registration, in any country",date,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+datum_eerste_tenaamstelling_in_nederland,date32[day],Date of first registration in the Netherlands,date,candidate feature,RDW vehicle table m9d7-ebf2,0.01,yes
+catalogusprijs,double,List price of the car when new,euro,candidate feature,RDW vehicle table m9d7-ebf2,19.55,yes
+maximale_constructiesnelheid,double,Maximum design speed,km/h,candidate feature,RDW vehicle table m9d7-ebf2,79.06,yes
+aantal_deuren,double,Number of doors,count,candidate feature,RDW vehicle table m9d7-ebf2,3.27,yes
+aantal_wielen,double,Number of wheels,count,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+lengte,double,Length of the car,cm,candidate feature,RDW vehicle table m9d7-ebf2,37.49,yes
+breedte,double,Width of the car,cm,candidate feature,RDW vehicle table m9d7-ebf2,66.07,yes
+plaats_chassisnummer,string,"Where the chassis number is stamped on the car, free text",,candidate feature,RDW vehicle table m9d7-ebf2,25.41,yes
+technische_max_massa_voertuig,double,Technically permitted maximum mass,kg,candidate feature,RDW vehicle table m9d7-ebf2,0.29,yes
+type,string,Type code given by the manufacturer,,candidate feature,RDW vehicle table m9d7-ebf2,21.39,yes
+typegoedkeuringsnummer,string,EU type-approval number,,candidate feature,RDW vehicle table m9d7-ebf2,4.93,yes
+variant,string,Variant within the type approval,,candidate feature,RDW vehicle table m9d7-ebf2,4.93,yes
+uitvoering,string,Version within the type approval,,candidate feature,RDW vehicle table m9d7-ebf2,4.93,yes
+volgnummer_wijziging_eu_typegoedkeuring,double,Revision number of the EU type approval,,candidate feature,RDW vehicle table m9d7-ebf2,4.99,yes
+vermogen_massarijklaar,double,Engine power divided by mass in running order,kW per kg,candidate feature,RDW vehicle table m9d7-ebf2,1.5,yes
+wielbasis,double,Wheelbase,cm,candidate feature,RDW vehicle table m9d7-ebf2,0.0,yes
+maximum_massa_samenstelling,double,Maximum mass of car and trailer together,kg,candidate feature,RDW vehicle table m9d7-ebf2,17.36,yes
+aantal_rolstoelplaatsen,double,Number of wheelchair places,count,candidate feature,RDW vehicle table m9d7-ebf2,90.51,yes
+hoogte_voertuig,double,Height of the car,cm,candidate feature,RDW vehicle table m9d7-ebf2,71.14,yes
+verticale_belasting_koppelpunt_getrokken_voertuig,double,Maximum vertical load on the towing coupling,kg,candidate feature,RDW vehicle table m9d7-ebf2,98.82,yes
+zuinigheidsclassificatie,string,"Energy label, A (most efficient) to G",,candidate feature,RDW vehicle table m9d7-ebf2,20.84,yes
+brandstof_omschrijving,string,Fuel of the car's first fuel row,,candidate feature,RDW fuel table 8ys7-d773,0.0,yes
+brandstofverbruik_gecombineerd,double,"Combined fuel consumption, older NEDC test",l per 100 km,candidate feature,RDW fuel table 8ys7-d773,14.93,yes
+co2_uitstoot_gecombineerd,double,"Combined CO2 emission, older NEDC test",g/km,candidate feature,RDW fuel table 8ys7-d773,9.84,yes
+co2_uitstoot_gewogen,double,Weighted CO2 emission of a plug-in hybrid,g/km,candidate feature,RDW fuel table 8ys7-d773,97.68,yes
+geluidsniveau_rijdend,double,Noise level when driving past,dB(A),candidate feature,RDW fuel table 8ys7-d773,36.42,yes
+geluidsniveau_stationair,double,Noise level when standing still,dB(A),candidate feature,RDW fuel table 8ys7-d773,3.7,yes
+emissiecode_omschrijving,string,"Emission code, the Euro class digit",,candidate feature,RDW fuel table 8ys7-d773,0.0,yes
+milieuklasse_eg_goedkeuring_licht,string,Directive code of the emission approval for light vehicles,,candidate feature,RDW fuel table 8ys7-d773,7.89,yes
+uitstoot_deeltjes_licht,double,Particulate emission,g/km,candidate feature,RDW fuel table 8ys7-d773,74.65,yes
+nettomaximumvermogen,double,Net maximum power of the combustion engine,kW,candidate feature,RDW fuel table 8ys7-d773,2.88,yes
+nominaal_continu_maximumvermogen,double,Continuous maximum power of the electric motor,kW,candidate feature,RDW fuel table 8ys7-d773,91.62,yes
+toerental_geluidsniveau,double,Engine speed at which the standing noise was measured,rpm,candidate feature,RDW fuel table 8ys7-d773,3.77,yes
+emis_deeltjes_type1_wltp,double,Particulate emission in the WLTP test,as recorded by RDW,candidate feature,RDW fuel table 8ys7-d773,92.89,yes
+emissie_co2_gecombineerd_wltp,double,"Combined CO2 emission, newer WLTP test",g/km,candidate feature,RDW fuel table 8ys7-d773,89.25,yes
+emis_co2_gewogen_gecombineerd_wltp,double,"Weighted combined CO2 emission of a plug-in hybrid, WLTP test",g/km,candidate feature,RDW fuel table 8ys7-d773,98.31,yes
+brandstof_verbruik_gecombineerd_wltp,double,"Combined fuel consumption, WLTP test",l per 100 km,candidate feature,RDW fuel table 8ys7-d773,91.5,yes
+brandstof_verbruik_gewogen_gecombineerd_wltp,double,"Weighted combined fuel consumption of a plug-in hybrid, WLTP test",l per 100 km,candidate feature,RDW fuel table 8ys7-d773,98.93,yes
+elektrisch_verbruik_enkel_elektrisch_wltp,double,"Electricity consumption when driving on electricity only, WLTP test",Wh/km,candidate feature,RDW fuel table 8ys7-d773,98.38,yes
+actie_radius_enkel_elektrisch_wltp,double,"Range on electricity only, WLTP test",km,candidate feature,RDW fuel table 8ys7-d773,98.32,yes
+netto_max_vermogen_elektrisch,double,Net maximum power of the electric motor,kW,candidate feature,RDW fuel table 8ys7-d773,93.36,yes
+klasse_hybride_elektrisch_voertuig,string,"Hybrid class. OVC-HEV is a plug-in hybrid, NOVC-HEV is not",,candidate feature,RDW fuel table 8ys7-d773,92.72,yes
+uitlaatemissieniveau,string,"Exhaust emission standard, for example EURO 4",,candidate feature,RDW fuel table 8ys7-d773,4.6,yes
+brandstofverbruik_gewogen_gecombineerd,double,"Weighted combined fuel consumption of a plug-in hybrid, NEDC test",l per 100 km,candidate feature,RDW fuel table 8ys7-d773,98.29,yes
+elektriciteitsverbruik_gewogen_gecombineerd,double,Weighted combined electricity consumption of a plug-in hybrid,Wh/km,candidate feature,RDW fuel table 8ys7-d773,98.77,yes
+actieradius_extern_oplaadbaar,double,Electric range of a car that can be charged from outside,km,candidate feature,RDW fuel table 8ys7-d773,98.88,yes
+laadvermogen,,RDW field 'Laadvermogen',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+oplegger_geremd,,RDW field 'Oplegger geremd',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+aanhangwagen_autonoom_geremd,,RDW field 'Aanhangwagen autonoom geremd',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+aanhangwagen_middenas_geremd,,RDW field 'Aanhangwagen middenas geremd',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+aantal_staanplaatsen,,RDW field 'Aantal staanplaatsen',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+afstand_hart_koppeling_tot_achterzijde_voertuig,,RDW field 'Afstand hart koppeling tot achterzijde voertuig',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+afstand_voorzijde_voertuig_tot_hart_koppeling,,RDW field 'Afstand voorzijde voertuig tot hart koppeling',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+afwijkende_maximum_snelheid,,RDW field 'Afwijkende maximum snelheid',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+europese_voertuigcategorie,,RDW field 'Europese voertuigcategorie',,left out: the same value in every row (M1),RDW vehicle table m9d7-ebf2,0.0,no
+europese_voertuigcategorie_toevoeging,,RDW field 'Europese voertuigcategorie toevoeging',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+europese_uitvoeringcategorie_toevoeging,,Addition to the European version category,,left out: empty for 99.12% of the rows,RDW vehicle table m9d7-ebf2,99.12,no
+type_gasinstallatie,,Type of LPG or CNG installation,,left out: empty for 99.06% of the rows,RDW vehicle table m9d7-ebf2,99.06,no
+maximum_ondersteunende_snelheid,,RDW field 'Maximum ondersteunende snelheid',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+maximum_last_onder_de_vooras_sen_tezamen_koppeling,,RDW field 'Maximum last onder de vooras(sen) (tezamen)/koppeling',,left out: empty for 99.99% of the rows,RDW vehicle table m9d7-ebf2,99.99,no
+type_remsysteem_voertuig_code,,RDW field 'Type remsysteem voertuig code',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+rupsonderstelconfiguratiecode,,RDW field 'Rupsonderstelconfiguratiecode',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+wielbasis_voertuig_minimum,,RDW field 'Wielbasis voertuig minimum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+wielbasis_voertuig_maximum,,RDW field 'Wielbasis voertuig maximum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+lengte_voertuig_minimum,,RDW field 'Lengte voertuig minimum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+lengte_voertuig_maximum,,RDW field 'Lengte voertuig maximum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+breedte_voertuig_minimum,,RDW field 'Breedte voertuig minimum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+breedte_voertuig_maximum,,RDW field 'Breedte voertuig maximum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+hoogte_voertuig_minimum,,RDW field 'Hoogte voertuig minimum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+hoogte_voertuig_maximum,,RDW field 'Hoogte voertuig maximum',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+massa_bedrijfsklaar_minimaal,,RDW field 'Massa bedrijfsklaar minimaal',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+massa_bedrijfsklaar_maximaal,,RDW field 'Massa bedrijfsklaar maximaal',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+technisch_toelaatbaar_massa_koppelpunt,,RDW field 'Technisch toelaatbaar massa koppelpunt',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+maximum_massa_technisch_maximaal,,RDW field 'Maximum massa technisch maximaal',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+maximum_massa_technisch_minimaal,,RDW field 'Maximum massa technisch minimaal',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+subcategorie_nederland,,RDW field 'Subcategorie Nederland',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+gem_lading_wrde,,RDW field 'Gemiddelde Lading Waarde',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+aerodyn_voorz,,RDW field 'Aerodynamische voorziening of uitrusting',,left out: empty for 99.66% of the rows,RDW vehicle table m9d7-ebf2,99.66,no
+massa_alt_aandr,,RDW field 'Additionele massa alternatieve aandrijving',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+verl_cab_ind,,RDW field 'Verlengde cabine indicator',,left out: empty for 99.66% of the rows,RDW vehicle table m9d7-ebf2,99.66,no
+aantal_passagiers_zitplaatsen_wettelijk,,RDW field 'Aantal passagiers zitplaatsen wettelijk',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+aanwijzingsnummer,,RDW field 'Aanwijzingsnummer',,left out: empty for 100.00% of the rows,RDW vehicle table m9d7-ebf2,100.0,no
+milieuklasse_eg_goedkeuring_zwaar,,RDW field 'Milieuklasse EG Goedkeuring (zwaar)',,left out: empty for 99.82% of the rows,RDW fuel table 8ys7-d773,99.82,no
+uitstoot_deeltjes_zwaar,,RDW field 'Uitstoot deeltjes (zwaar)',,left out: empty for 99.90% of the rows,RDW fuel table 8ys7-d773,99.9,no
+elektrisch_verbruik_extern_opladen_wltp,,"Electricity consumption of a plug-in hybrid, WLTP test",Wh/km,left out: empty for 99.30% of the rows,RDW fuel table 8ys7-d773,99.3,no
+actie_radius_extern_opladen_wltp,,"Electric range of a plug-in hybrid, WLTP test",km,left out: empty for 99.36% of the rows,RDW fuel table 8ys7-d773,99.36,no
+max_vermogen_15_minuten,,RDW field 'Max vermogen 15 minuten',,left out: empty for 100.00% of the rows,RDW fuel table 8ys7-d773,100.0,no
+opgegeven_maximum_snelheid,,RDW field 'Opgegeven maximum snelheid',,left out: empty for 100.00% of the rows,RDW fuel table 8ys7-d773,100.0,no
+co2_emissieklasse,,RDW field 'CO2 emissieklasse',,left out: empty for 100.00% of the rows,RDW fuel table 8ys7-d773,100.0,no
+actieradius,,Electric range,km,left out: empty for 99.34% of the rows,RDW fuel table 8ys7-d773,99.34,no
+elektriciteitsverbruik_volledig_elektrisch,,Electricity consumption of a fully electric car,Wh/km,left out: empty for 99.39% of the rows,RDW fuel table 8ys7-d773,99.39,no
+vervaldatum_apk,,RDW field 'Vervaldatum APK',,left out: outcome: the current APK expiry date is set by this and later inspections,RDW vehicle table m9d7-ebf2,,no
+vervaldatum_apk_dt,,RDW field 'Vervaldatum APK DT',,left out: outcome: same field as a date,RDW vehicle table m9d7-ebf2,,no
+datum_tenaamstelling,,RDW field 'Datum tenaamstelling',,"left out: today's snapshot: registration date of the current owner, changes when the car is sold",RDW vehicle table m9d7-ebf2,,no
+datum_tenaamstelling_dt,,RDW field 'Datum tenaamstelling DT',,left out: today's snapshot: same field as a date,RDW vehicle table m9d7-ebf2,,no
+export_indicator,,RDW field 'Export indicator',,"left out: today's snapshot: set when a car is exported, which happens after the inspection",RDW vehicle table m9d7-ebf2,,no
+jaar_laatste_registratie_tellerstand,,RDW field 'Jaar laatste registratie tellerstand',,left out: updated at each inspection: year of the last odometer registration,RDW vehicle table m9d7-ebf2,,no
+tellerstandoordeel,,RDW field 'Tellerstandoordeel',,left out: updated at each inspection: current odometer judgement,RDW vehicle table m9d7-ebf2,,no
+code_toelichting_tellerstandoordeel,,RDW field 'Code toelichting tellerstandoordeel',,left out: updated at each inspection: explanation of the odometer judgement,RDW vehicle table m9d7-ebf2,,no
+wam_verzekerd,,RDW field 'WAM verzekerd',,left out: today's snapshot: current insurance status,RDW vehicle table m9d7-ebf2,,no
+tenaamstellen_mogelijk,,RDW field 'Tenaamstellen mogelijk',,left out: today's snapshot: whether the car can be transferred now,RDW vehicle table m9d7-ebf2,,no
+openstaande_terugroepactie_indicator,,RDW field 'Openstaande terugroepactie indicator',,"left out: today's snapshot: recall open today, not on the inspection date",RDW vehicle table m9d7-ebf2,,no
+wacht_op_keuren,,RDW field 'Wacht op keuren',,"left out: today's snapshot, and withheld by RDW in the open data",RDW vehicle table m9d7-ebf2,,no
+taxi_indicator,,RDW field 'Taxi indicator',,left out: today's snapshot: current taxi registration,RDW vehicle table m9d7-ebf2,,no
+registratie_datum_goedkeuring_afschrijvingsmoment_bpm,,RDW field 'Registratie datum goedkeuring (afschrijvingsmoment BPM)',,"left out: can be updated after registration, mostly empty",RDW vehicle table m9d7-ebf2,,no
+registratie_datum_goedkeuring_afschrijvingsmoment_bpm_dt,,RDW field 'Registratie datum goedkeuring (afschrijvingsmoment BPM) DT',,left out: same field as a date,RDW vehicle table m9d7-ebf2,,no
+vervaldatum_tachograaf,,RDW field 'Vervaldatum tachograaf',,"left out: outcome of a tachograph inspection, empty for passenger cars",RDW vehicle table m9d7-ebf2,,no
+vervaldatum_tachograaf_dt,,RDW field 'Vervaldatum tachograaf DT',,left out: same field as a date,RDW vehicle table m9d7-ebf2,,no
+datum_eerste_toelating_dt,,RDW field 'Datum eerste toelating DT',,left out: duplicate of datum_eerste_toelating,RDW vehicle table m9d7-ebf2,,no
+datum_eerste_tenaamstelling_in_nederland_dt,,RDW field 'Datum eerste tenaamstelling in Nederland DT',,left out: duplicate of datum_eerste_tenaamstelling_in_nederland,RDW vehicle table m9d7-ebf2,,no
+voertuigsoort,,RDW field 'Voertuigsoort',,left out: constant: only passenger cars are pulled,RDW vehicle table m9d7-ebf2,,no
+api_gekentekende_voertuigen_assen,,RDW field 'API Gekentekende_voertuigen_assen',,"left out: web link, no information",RDW vehicle table m9d7-ebf2,,no
+api_gekentekende_voertuigen_brandstof,,RDW field 'API Gekentekende_voertuigen_brandstof',,"left out: web link, no information",RDW vehicle table m9d7-ebf2,,no
+api_gekentekende_voertuigen_carrosserie,,RDW field 'API Gekentekende_voertuigen_carrosserie',,"left out: web link, no information",RDW vehicle table m9d7-ebf2,,no
+api_gekentekende_voertuigen_carrosserie_specifiek,,RDW field 'API Gekentekende_voertuigen_carrosserie_specifiek',,"left out: web link, no information",RDW vehicle table m9d7-ebf2,,no
+api_gekentekende_voertuigen_voertuigklasse,,RDW field 'API Gekentekende_voertuigen_voertuigklasse',,"left out: web link, no information",RDW vehicle table m9d7-ebf2,,no

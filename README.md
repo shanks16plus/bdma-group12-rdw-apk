@@ -23,6 +23,9 @@ The data is too large for GitHub, so the `data/` folder is ignored. `data/DATA_V
 - `part_b_analysis.py` is the full analysis, in the same order as the report sections
 - `requirements.txt` lists the Python packages with exact versions
 - `DATA_PLAN.md` is the data plan from Phase 0, with its verification
+- `HANDOFF.md` describes the clean file for the modelling stage
+- `CLEANING_LOG.md` lists every cleaning step
+- `outputs/tables/` holds the tables behind the numbers in the report
 
 ## Setup
 
@@ -32,4 +35,16 @@ python3 -m venv .venv
 .venv/bin/python part_b_analysis.py
 ```
 
-`python part_b_analysis.py --pull` downloads the raw data again from the RDW API (about an hour, about 2 GB). Teammates do not need to do this. They copy the shared files from the group OneDrive into `data/`. Instructions follow with the handoff file.
+## Getting the data (teammates)
+
+1. Download `clean_inspections.parquet` from the shared Google Drive folder "BDMA Group 12 - RDW APK data".
+2. Put it in `data/processed/` inside this repo.
+3. Read `HANDOFF.md` first. It explains the columns, the target variants and what must not be used as a feature.
+
+`CLEANING_LOG.md` lists every cleaning step with its counts. `outputs/tables/data_dictionary.csv` describes every column. `data/DATA_VERSION.md` has the checksum of the file, so you can check you hold the same version.
+
+## Rebuilding (not needed for modelling)
+
+- `python part_b_analysis.py --pull` downloads the raw data again from the RDW API (about an hour, about 1 GB), then joins and cleans it. RDW changes its data every day, so a new pull will not match the shared file exactly.
+- `python part_b_analysis.py --join` rebuilds the joined table from `data/raw/`.
+- `python part_b_analysis.py --clean` rebuilds the clean file from the joined table. The cleaning rules are in the configuration block at the top of `part_b_analysis.py`.

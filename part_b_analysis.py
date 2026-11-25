@@ -13,6 +13,7 @@ finished files are kept and only the missing parts are fetched.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import duckdb
+import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import requests
 from dotenv import load_dotenv
@@ -126,6 +129,158 @@ VEHICLE_FIELDS_NOT_CARRIED = {
 }
 
 
+# Cleaning settings (Section 2). Every rule that removes a row or changes a value is in this block.
+CLEAN_FILE_NAME = "clean_inspections.parquet"
+CSV_SAMPLE_ROWS = 200_000  # rows in the CSV extract, for anyone who wants to look at the data without Parquet
+
+# Row rules, applied in this order. Each one is the condition a row must meet to stay.
+ROW_RULES = [
+    ("report date inside the complete archive", "NOT is_archive_remnant",
+     f"RDW's archive is complete from {ARCHIVE_COMPLETE_FROM}. Older rows are leftovers without full coverage."),
+    ("first report of the car on that day", "is_first_report_of_day",
+     "A second report on the same day corrects or re-tests the first one. It is not a new inspection."),
+    ("not a re-test after a rejection", "NOT is_retest_after_rejection",
+     f"A report within {RETEST_WINDOW_DAYS} days after a rejection finishes the same inspection and often lists the same defects again."),
+    ("first registration not after the inspection", "coalesce(vehicle_age_years >= 0, TRUE)",
+     "A car cannot be inspected before it is first registered, so these are registration errors."),
+    ("a rejection has at least one recorded defect", "NOT (is_rejected AND defect_rows = 0)",
+     "A rejection without any defect row contradicts itself, so its label cannot be trusted."),
+]
+# A column that is empty for more than this share of the kept rows, or has one value only, is left out.
+DROP_COLUMN_IF_MISSING_ABOVE = 0.99
+# RDW writes 0 in these fields when the value is unknown or does not apply. 0 is not a possible value.
+ZERO_MEANS_MISSING = [
+    "aantal_cilinders", "aantal_deuren", "lengte", "breedte", "hoogte_voertuig", "technische_max_massa_voertuig",
+    "vermogen_massarijklaar", "maximum_massa_samenstelling", "afstand_hart_koppeling_tot_achterzijde_voertuig",
+    "afstand_voorzijde_voertuig_tot_hart_koppeling", "maximum_last_onder_de_vooras_sen_tezamen_koppeling",
+    "maximum_ondersteunende_snelheid", "brandstofverbruik_gecombineerd", "actieradius",
+    "actieradius_extern_oplaadbaar", "elektriciteitsverbruik_volledig_elektrisch",
+    "elektriciteitsverbruik_gewogen_gecombineerd", "netto_max_vermogen_elektrisch",
+    "nominaal_continu_maximumvermogen",
+]
+# Physical limits. A value outside them is a data-entry error and is set to missing. The row stays.
+PLAUSIBLE_RANGE = {
+    "aantal_cilinders": (1, 16), "cilinderinhoud": (50, 10_000), "aantal_zitplaatsen": (1, 9),
+    "aantal_deuren": (1, 6), "massa_ledig_voertuig": (300, 3_500), "massa_rijklaar": (400, 3_600),
+    "lengte": (200, 1_200), "breedte": (100, 260), "hoogte_voertuig": (90, 400), "wielbasis": (120, 700),
+    "geluidsniveau_stationair": (30, 130), "geluidsniveau_rijdend": (30, 130), "nettomaximumvermogen": (1, 1_500),
+    # List prices of 1 euro or of 9 million euro for a Fiat 500 are typing errors.
+    "catalogusprijs": (1_000, 1_000_000), "co2_uitstoot_gecombineerd": (10, 700),
+}
+DATE_FIELDS = ["datum_eerste_toelating", "datum_eerste_tenaamstelling_in_nederland"]
+# Numeric fields summarised with the IQR rule in outputs/tables/outlier_summary.csv. Extreme but
+# possible values are kept: capping or transforming them is a modelling choice.
+OUTLIER_SUMMARY_FIELDS = ["vehicle_age_years", "catalogusprijs", "bruto_bpm", "massa_ledig_voertuig",
+                          "cilinderinhoud", "nettomaximumvermogen", "co2_uitstoot_gecombineerd"]
+
+# Meaning and unit of every column in the clean file, for the data dictionary.
+COLUMN_NOTES = {
+    "kenteken": ("Licence plate of the car. Identifies the car, not a feature", ""),
+    "report_date": ("Date the inspection was reported to RDW", "date"),
+    "report_time": ("Time of the report, four digits HHMM", "HHMM"),
+    "report_year": ("Year of the report", "year"),
+    "report_month": ("Month of the report, 1 to 12", ""),
+    "report_weekday": ("Day of the week of the report, 1 is Monday", ""),
+    "vehicle_age_years": ("Age of the car at the inspection, from its first registration", "years"),
+    "is_rejected": ("Outcome. True when the car was formally rejected at this report", ""),
+    "apk_valid_until": ("Outcome. New APK expiry date given at this report, empty when rejected. Never a feature", "date"),
+    "has_any_record": ("Target variant. 1 when the report has any defect, advice or remark row", "0/1"),
+    "has_defect_or_advice": ("Target variant. 1 when the report has a reject point, repair advice or advisory", "0/1"),
+    "has_reject_or_repair_advice": ("Target variant. 1 when the report has a reject point or repair advice", "0/1"),
+    "has_reject_point": ("Target variant. 1 when the report has at least one reject point (a defect that must be repaired to pass)", "0/1"),
+    "has_reject_point_excl_210": ("Target variant. As has_reject_point, not counting code 210 (tyre pressure)", "0/1"),
+    "defect_rows": ("Number of different codes recorded at this report, all families", "count"),
+    "defect_items": ("Number of recorded items, all families (one code can be found on several parts)", "count"),
+    "reject_codes": ("Number of different reject-point codes at this report", "count"),
+    "reject_items": ("Number of reject-point items at this report", "count"),
+    "reject_codes_excl_210": ("Number of different reject-point codes, not counting code 210", "count"),
+    "repair_advice_codes": ("Number of repair-advice codes (RA, warning lights and leaks)", "count"),
+    "advisory_codes": ("Number of advisory codes (AC, wear close to the limit)", "count"),
+    "remark_codes": ("Number of remark codes (OP, not a defect)", "count"),
+    "inspection_number": ("Position of this inspection among the car's inspections in this file, 1 is the earliest", "count"),
+    "has_previous_inspection": ("True when the file holds an earlier inspection of the same car", ""),
+    "days_since_previous_inspection": ("Days since the car's previous inspection in this file", "days"),
+    "previous_has_reject_point": ("has_reject_point of the car's previous inspection", "0/1"),
+    "previous_has_defect_or_advice": ("has_defect_or_advice of the car's previous inspection", "0/1"),
+    "previous_reject_codes": ("reject_codes of the car's previous inspection", "count"),
+    "previous_advice_codes": ("Repair-advice plus advisory codes at the car's previous inspection", "count"),
+    "previous_is_rejected": ("True when the car's previous inspection started with a rejection", ""),
+    "is_first_inspection_in_calendar_year": ("True for the car's first inspection in that calendar year. Optional stricter filter", ""),
+    "is_imported": ("True when the car was first registered abroad and came to the Netherlands later", ""),
+    "fuel_rows": ("Number of fuel rows RDW holds for the car", "count"),
+    "fuel_types": ("All fuels of the car in alphabetical order, for example Benzine+Elektriciteit", ""),
+    "fuel_group": ("Fuel in six groups: petrol, diesel, electric, hybrid, gas, other", ""),
+    "is_plug_in_hybrid": ("True when RDW classes the car as a plug-in hybrid (OVC-HEV)", ""),
+    "merk": ("Brand", ""),
+    "handelsbenaming": ("Model name", ""),
+    "bruto_bpm": ("Purchase tax (BPM) charged when the car was new", "euro"),
+    "inrichting": ("Body type, for example hatchback or stationwagen", ""),
+    "aantal_zitplaatsen": ("Number of seats", "count"),
+    "eerste_kleur": ("Main colour", ""),
+    "tweede_kleur": ("Second colour", ""),
+    "aantal_cilinders": ("Number of cylinders. Empty for electric cars", "count"),
+    "cilinderinhoud": ("Engine displacement. Empty for electric cars", "cm3"),
+    "massa_ledig_voertuig": ("Mass of the empty car", "kg"),
+    "toegestane_maximum_massa_voertuig": ("Permitted maximum mass of the loaded car", "kg"),
+    "massa_rijklaar": ("Mass in running order, the empty mass plus 100 kg", "kg"),
+    "maximum_massa_trekken_ongeremd": ("Maximum mass of an unbraked trailer. Empty when towing is not approved", "kg"),
+    "maximum_trekken_massa_geremd": ("Maximum mass of a braked trailer. Empty when towing is not approved", "kg"),
+    "datum_eerste_toelating": ("Date of first registration, in any country", "date"),
+    "datum_eerste_tenaamstelling_in_nederland": ("Date of first registration in the Netherlands", "date"),
+    "catalogusprijs": ("List price of the car when new", "euro"),
+    "maximale_constructiesnelheid": ("Maximum design speed", "km/h"),
+    "aantal_deuren": ("Number of doors", "count"),
+    "aantal_wielen": ("Number of wheels", "count"),
+    "lengte": ("Length of the car", "cm"),
+    "breedte": ("Width of the car", "cm"),
+    "hoogte_voertuig": ("Height of the car", "cm"),
+    "plaats_chassisnummer": ("Where the chassis number is stamped on the car, free text", ""),
+    "technische_max_massa_voertuig": ("Technically permitted maximum mass", "kg"),
+    "type": ("Type code given by the manufacturer", ""),
+    "typegoedkeuringsnummer": ("EU type-approval number", ""),
+    "variant": ("Variant within the type approval", ""),
+    "uitvoering": ("Version within the type approval", ""),
+    "volgnummer_wijziging_eu_typegoedkeuring": ("Revision number of the EU type approval", ""),
+    "vermogen_massarijklaar": ("Engine power divided by mass in running order", "kW per kg"),
+    "wielbasis": ("Wheelbase", "cm"),
+    "maximum_massa_samenstelling": ("Maximum mass of car and trailer together", "kg"),
+    "aantal_rolstoelplaatsen": ("Number of wheelchair places", "count"),
+    "verticale_belasting_koppelpunt_getrokken_voertuig": ("Maximum vertical load on the towing coupling", "kg"),
+    "zuinigheidsclassificatie": ("Energy label, A (most efficient) to G", ""),
+    "brandstof_omschrijving": ("Fuel of the car's first fuel row", ""),
+    "brandstofverbruik_gecombineerd": ("Combined fuel consumption, older NEDC test", "l per 100 km"),
+    "co2_uitstoot_gecombineerd": ("Combined CO2 emission, older NEDC test", "g/km"),
+    "co2_uitstoot_gewogen": ("Weighted CO2 emission of a plug-in hybrid", "g/km"),
+    "geluidsniveau_rijdend": ("Noise level when driving past", "dB(A)"),
+    "geluidsniveau_stationair": ("Noise level when standing still", "dB(A)"),
+    "emissiecode_omschrijving": ("Emission code, the Euro class digit", ""),
+    "milieuklasse_eg_goedkeuring_licht": ("Directive code of the emission approval for light vehicles", ""),
+    "uitstoot_deeltjes_licht": ("Particulate emission", "g/km"),
+    "nettomaximumvermogen": ("Net maximum power of the combustion engine", "kW"),
+    "nominaal_continu_maximumvermogen": ("Continuous maximum power of the electric motor", "kW"),
+    "toerental_geluidsniveau": ("Engine speed at which the standing noise was measured", "rpm"),
+    "emis_deeltjes_type1_wltp": ("Particulate emission in the WLTP test", "as recorded by RDW"),
+    "emissie_co2_gecombineerd_wltp": ("Combined CO2 emission, newer WLTP test", "g/km"),
+    "emis_co2_gewogen_gecombineerd_wltp": ("Weighted combined CO2 emission of a plug-in hybrid, WLTP test", "g/km"),
+    "brandstof_verbruik_gecombineerd_wltp": ("Combined fuel consumption, WLTP test", "l per 100 km"),
+    "brandstof_verbruik_gewogen_gecombineerd_wltp": ("Weighted combined fuel consumption of a plug-in hybrid, WLTP test", "l per 100 km"),
+    "elektrisch_verbruik_enkel_elektrisch_wltp": ("Electricity consumption when driving on electricity only, WLTP test", "Wh/km"),
+    "actie_radius_enkel_elektrisch_wltp": ("Range on electricity only, WLTP test", "km"),
+    "netto_max_vermogen_elektrisch": ("Net maximum power of the electric motor", "kW"),
+    "klasse_hybride_elektrisch_voertuig": ("Hybrid class. OVC-HEV is a plug-in hybrid, NOVC-HEV is not", ""),
+    "uitlaatemissieniveau": ("Exhaust emission standard, for example EURO 4", ""),
+    "brandstofverbruik_gewogen_gecombineerd": ("Weighted combined fuel consumption of a plug-in hybrid, NEDC test", "l per 100 km"),
+    "elektriciteitsverbruik_gewogen_gecombineerd": ("Weighted combined electricity consumption of a plug-in hybrid", "Wh/km"),
+    "actieradius_extern_oplaadbaar": ("Electric range of a car that can be charged from outside", "km"),
+    "actieradius": ("Electric range", "km"),
+    "elektriciteitsverbruik_volledig_elektrisch": ("Electricity consumption of a fully electric car", "Wh/km"),
+    "elektrisch_verbruik_extern_opladen_wltp": ("Electricity consumption of a plug-in hybrid, WLTP test", "Wh/km"),
+    "actie_radius_extern_opladen_wltp": ("Electric range of a plug-in hybrid, WLTP test", "km"),
+    "type_gasinstallatie": ("Type of LPG or CNG installation", ""),
+    "europese_uitvoeringcategorie_toevoeging": ("Addition to the European version category", ""),
+}
+
+
 # =============================================================================
 # 1. Data pull and join (Role 1)
 # =============================================================================
@@ -136,6 +291,24 @@ VEHICLE_FIELDS_NOT_CARRIED = {
 
 def log(message):
     print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
+PROGRESS_FILE = DATA_DIR / "_progress_status.json"
+_progress_started = {}
+
+
+def show_progress(task, done, total, note="", state="running"):
+    """Tell the progress page (data/raw/_progress_page.py, http://localhost:8765) where a
+    long step stands. It only writes a tiny status file and never affects the results."""
+    now = time.time()
+    status = {"task": task, "done": done, "total": total, "note": note, "state": state,
+              "started": _progress_started.setdefault(task, now), "updated": now, "pid": os.getpid()}
+    try:
+        temporary = PROGRESS_FILE.with_name(PROGRESS_FILE.name + ".tmp")
+        temporary.write_text(json.dumps(status))
+        os.replace(temporary, PROGRESS_FILE)
+    except OSError:
+        pass
 
 
 def new_session():
@@ -485,8 +658,8 @@ def write_data_version(manifest):
         "- Source: RDW open data, https://opendata.rdw.nl, licence CC0",
         "- Every column of every table is stored as text, exactly as the API sends it.",
         "- RDW refreshes these tables every morning and removes reports of vehicles that",
-        "  left the register, so a fresh pull will not match exactly. The files shared in",
-        "  the group OneDrive are the single source of truth.",
+        "  left the register, so a fresh pull will not match exactly. The files in the shared",
+        "  group folder are the single source of truth.",
         "",
         "## Raw layer (`data/raw/`)",
         "",
@@ -504,7 +677,29 @@ def write_data_version(manifest):
         lines += [f"**{t['table']}** (`{t['dataset_id']}`)", "",
                   f"- count before the pull: `{json.dumps(t['count_query'])}`",
                   f"- rows: `{json.dumps(t['row_query'])}`", ""]
+    processed = []
+    for name in ("inspections_joined.parquet", CLEAN_FILE_NAME):
+        path = PROCESSED_DIR / name
+        if path.exists():
+            details = pq.read_metadata(path)
+            processed.append(f"| {name} | {details.num_rows:,} | {details.num_columns} | "
+                             f"{path.stat().st_size / 1e6:,.1f} | `{file_sha256(path)}` |")
+    if processed:
+        lines += ["## Processed layer (`data/processed/`)", "",
+                  "| File | Rows | Columns | MB | SHA-256 |", "|---|---:|---:|---:|---|"] + processed + [""]
     (DATA_DIR / "DATA_VERSION.md").write_text("\n".join(lines) + "\n")
+
+
+def save_raw_schema(raw_dir=RAW_DIR):
+    """RDW's declared type, display name and description of every field, saved next to the raw
+    data. The cleaning step uses the declared types instead of guessing them."""
+    session, schema = new_session(), {}
+    for table, dataset_id in RDW_DATASETS.items():
+        metadata = api_get_json(session, RDW_METADATA_URL.format(dataset_id=dataset_id))
+        schema[table] = [{"field": c["fieldName"], "type": c["dataTypeName"], "name": c.get("name", ""),
+                          "description": (c.get("description") or "").strip()}
+                         for c in metadata["columns"] if not c["fieldName"].startswith(":")]
+    write_json_atomically(schema, raw_dir / "_schema.json")
 
 
 def pull_raw_layer(raw_dir=RAW_DIR, smoke_test=False):
@@ -539,6 +734,7 @@ def pull_raw_layer(raw_dir=RAW_DIR, smoke_test=False):
         "pull_end_date": PULL_END_DATE, "smoke_test": smoke_test, "tables": tables,
     }
     write_json_atomically(manifest, raw_dir / "_pull_manifest.json")
+    save_raw_schema(raw_dir)
     if not smoke_test:
         write_data_version(manifest)
     log("RAW LAYER COMPLETE" if not smoke_test else "SMOKE TEST COMPLETE")
@@ -732,6 +928,7 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
         con.execute(("CREATE TABLE inspection_rows AS " if number == 0 else "INSERT INTO inspection_rows ") + select)
         if (number + 1) % 4 == 0 or number + 1 == len(plate_ranges):
             log(f"join: history {number + 1}/{len(plate_ranges)} plate ranges")
+        show_progress("Joining tables", number + 1, 2 * len(plate_ranges), "report history and target variants")
     if one("SELECT count(*) FROM inspection_rows") != car_reports:
         raise RuntimeError("join: the plate ranges did not cover every report")
     log(f"join: report history and targets ready, {(time.time() - started) / 60:.1f} min")
@@ -764,6 +961,8 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
         rows_written += chunk.num_rows
         if (number + 1) % 2 == 0 or number + 1 == len(plate_ranges):
             log(f"join: writing {number + 1}/{len(plate_ranges)} plate ranges, {rows_written:,} rows")
+        show_progress("Joining tables", len(plate_ranges) + number + 1, 2 * len(plate_ranges),
+                      f"writing the joined file, {rows_written:,} rows so far")
     writer.close()
     if rows_written != car_reports:
         raise RuntimeError(f"join: wrote {rows_written:,} rows, expected {car_reports:,}")
@@ -843,6 +1042,495 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
 # =============================================================================
 # 2. Cleaning and missing values (Role 1)
 # =============================================================================
+# The joined table becomes the clean file that is handed to the modelling stage.
+# Pipeline as taught in session 2: raw data -> join -> cleaning -> analysis. The raw data and
+# the joined table are never changed, so every choice below can be made differently and rerun.
+
+
+def file_sha256(path):
+    """Fingerprint of a file, so everyone can check they hold the same version."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def markdown_table(rows, columns):
+    lines = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
+    for row in rows:
+        cells = [f"{row[c]:,}" if isinstance(row[c], int) and not isinstance(row[c], bool) else str(row[c]) for c in columns]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def build_clean_file(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_DIR, docs_dir=PROJECT_DIR,
+                     schema_path=RAW_DIR / "_schema.json", update_data_version=True):
+    task = "Cleaning the data"
+    try:
+        return _build_clean_file(task, processed_dir, tables_dir, docs_dir, schema_path, update_data_version)
+    except Exception as error:
+        show_progress(task, 0, 1, f"stopped with an error: {str(error)[:200]}", state="error")
+        raise
+
+
+def _build_clean_file(task, processed_dir, tables_dir, docs_dir, schema_path, update_data_version):
+    started = time.time()
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    joined_path = processed_dir / "inspections_joined.parquet"
+    clean_path = processed_dir / CLEAN_FILE_NAME
+    joined = f"read_parquet({sql_path(joined_path)})"
+    work_dir = processed_dir / "_clean_work"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True)
+    con = duckdb.connect()
+    con.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
+    con.execute(f"SET threads = {DUCKDB_THREADS}")
+    con.execute(f"SET temp_directory = {sql_path(work_dir / 'tmp')}")
+    con.execute("SET preserve_insertion_order = false")
+
+    def one(sql):
+        return con.execute(sql).fetchall()[0][0]
+
+    cleaning_log = []
+
+    def record(action, rule, affected, rows_before, rows_after, note):
+        cleaning_log.append({"step": len(cleaning_log) + 1, "action": action, "rule": rule, "affected": affected,
+                             "rows_before": rows_before, "rows_after": rows_after, "note": note})
+
+    plate_count = one(f"SELECT count(DISTINCT kenteken) FROM {joined}")
+    chunks = max(1, min(JOIN_CHUNKS, plate_count // 1_000))
+    total_units = 2 * chunks + 8
+    show_progress(task, 1, total_units, "counting the rows each rule removes")
+
+    # --- Step 1. Rows. Duplicates are looked for by exact match on the key (session 3), then the
+    # row rules are applied one after the other, counting what each one removes.
+    joined_rows = one(f"SELECT count(*) FROM {joined}")
+    duplicate_rows = one(f"SELECT count(*) FROM {joined} WHERE has_duplicate_key")
+    record("check", "duplicate reports (same car, date and time)", duplicate_rows, joined_rows, joined_rows,
+           "Exact match on the key fields. Rows found would be flagged in has_duplicate_key.")
+    conditions, rows_before = [], joined_rows
+    for name, condition, reason in ROW_RULES:
+        conditions.append(f"({condition})")
+        rows_after = one(f"SELECT count(*) FROM {joined} WHERE {' AND '.join(conditions)}")
+        record("remove rows", name, rows_before - rows_after, rows_before, rows_after, reason)
+        rows_before = rows_after
+    keep = " AND ".join(conditions)
+    kept_rows = rows_before
+    log(f"clean: {kept_rows:,} of {joined_rows:,} rows stay")
+
+    # --- Step 2. Types. RDW says which fields are numbers. Some fuel fields are stored as text but
+    # hold numbers only, which is checked on every 50th car. Everything else stays text.
+    show_progress(task, 2, total_units, "working out the type of every column")
+    columns = [row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {joined}").fetchall()]
+    source_fields = [c for c in columns[columns.index("vehicle_age_years") + 1:] if c not in ("fuel_rows", "fuel_types")]
+    declared, display_name, source_table = {}, {}, {}
+    if schema_path.exists():
+        for table in ("vehicles", "fuel"):
+            for column in json.loads(schema_path.read_text())[table]:
+                declared[column["field"]] = column["type"]
+                display_name[column["field"]] = column["name"]
+                source_table[column["field"]] = table
+    con.execute(f"CREATE TEMP TABLE typing_sample AS SELECT {', '.join(source_fields)} FROM {joined} "
+                f"WHERE {keep} AND hash(kenteken) % 50 = 0")
+    probe = con.execute("SELECT " + ", ".join(f"count({f}), count(TRY_CAST({f} AS DOUBLE))" for f in source_fields)
+                        + " FROM typing_sample").fetchall()[0]
+    numeric_fields = [f for i, f in enumerate(source_fields) if f not in DATE_FIELDS and
+                      (declared.get(f) == "number" or (probe[2 * i] > 0 and probe[2 * i] == probe[2 * i + 1]))]
+    text_typed_numbers = [f for f in numeric_fields if declared.get(f) != "number"]
+
+    def cleaned(field):
+        """The SQL that turns a text field of the joined table into its clean, typed value."""
+        if field in DATE_FIELDS:
+            return f"try_strptime({field}, '%Y%m%d')::DATE"
+        if field in numeric_fields:
+            value = f"TRY_CAST({field} AS DOUBLE)"
+            if field in ZERO_MEANS_MISSING:
+                value = f"nullif({value}, 0)"
+            if field in PLAUSIBLE_RANGE:
+                low, high = PLAUSIBLE_RANGE[field]
+                value = f"CASE WHEN {value} BETWEEN {low} AND {high} THEN {value} END"
+            return value
+        return f"nullif(trim({field}), '')"
+
+    # Counters for every value that a rule changes, so the log can state exact numbers.
+    counters = {}
+    for field in numeric_fields:
+        number = f"TRY_CAST({field} AS DOUBLE)"
+        if field in text_typed_numbers:
+            counters[("not a number, set to missing", field)] = f"count({field}) - count({number})"
+        if field in ZERO_MEANS_MISSING:
+            counters[("0 set to missing", field)] = f"count(*) FILTER (WHERE {number} = 0)"
+        if field in PLAUSIBLE_RANGE:
+            low, high = PLAUSIBLE_RANGE[field]
+            zero = f"{number} <> 0 AND " if field in ZERO_MEANS_MISSING else ""
+            counters[(f"outside {low} to {high}, set to missing", field)] = \
+                f"count(*) FILTER (WHERE {zero}{number} NOT BETWEEN {low} AND {high})"
+    for field in DATE_FIELDS:
+        counters[("not a valid date, set to missing", field)] = \
+            f"count({field}) - count(try_strptime({field}, '%Y%m%d'))"
+    counter_keys = list(counters)
+    counter_totals = dict.fromkeys(counter_keys, 0)
+
+    # --- Step 3. One pass over the data in plate ranges: keep the rows, set the types, and work out
+    # each car's history again among the rows that stay (the previous INSPECTION, not the previous report).
+    bounds = [row[0] for row in con.execute(f"""
+        SELECT max(kenteken) FROM (SELECT kenteken, ntile({chunks}) OVER (ORDER BY kenteken) AS chunk
+                                   FROM (SELECT DISTINCT kenteken FROM {joined} WHERE {keep}))
+        GROUP BY chunk ORDER BY 1""").fetchall()]
+    plate_ranges = list(zip([""] + bounds[:-1], bounds))
+    typed_fields = ",\n".join(f"{cleaned(f)} AS {f}" for f in source_fields)
+    temporary = work_dir / "all_columns.parquet"
+    writer, rows_written, present, lowest, highest = None, 0, {}, {}, {}
+    for number, (lower, upper) in enumerate(plate_ranges):
+        in_range = f"kenteken > '{lower}' AND kenteken <= '{upper}'"
+        chunk = con.sql(f"""
+            WITH kept AS (SELECT * FROM {joined} WHERE {keep} AND {in_range})
+            SELECT kenteken, report_date, report_time,
+                   year(report_date)::SMALLINT AS report_year,
+                   month(report_date)::TINYINT AS report_month,
+                   isodow(report_date)::TINYINT AS report_weekday,
+                   round(vehicle_age_years, 2) AS vehicle_age_years,
+                   is_rejected, apk_valid_until,
+                   has_any_record, has_defect_or_advice, has_reject_or_repair_advice, has_reject_point,
+                   has_reject_point_excl_210,
+                   defect_rows, defect_items, reject_codes, reject_items, reject_codes_excl_210,
+                   repair_advice_codes, advisory_codes, remark_codes,
+                   (row_number() OVER car)::SMALLINT AS inspection_number,
+                   lag(report_date) OVER car IS NOT NULL AS has_previous_inspection,
+                   date_diff('day', lag(report_date) OVER car, report_date) AS days_since_previous_inspection,
+                   lag(has_reject_point) OVER car AS previous_has_reject_point,
+                   lag(has_defect_or_advice) OVER car AS previous_has_defect_or_advice,
+                   lag(reject_codes) OVER car AS previous_reject_codes,
+                   lag(repair_advice_codes + advisory_codes) OVER car AS previous_advice_codes,
+                   lag(is_rejected) OVER car AS previous_is_rejected,
+                   year(lag(report_date) OVER car) IS DISTINCT FROM year(report_date)
+                       AS is_first_inspection_in_calendar_year,
+                   coalesce(try_strptime(datum_eerste_tenaamstelling_in_nederland, '%Y%m%d')
+                            > try_strptime(datum_eerste_toelating, '%Y%m%d'), FALSE) AS is_imported,
+                   fuel_rows::TINYINT AS fuel_rows, fuel_types,
+                   CASE WHEN fuel_types = 'Benzine' THEN 'petrol'
+                        WHEN fuel_types = 'Diesel' THEN 'diesel'
+                        WHEN fuel_types = 'Elektriciteit' THEN 'electric'
+                        WHEN fuel_types LIKE '%Elektriciteit%'
+                             AND (fuel_types LIKE '%Benzine%' OR fuel_types LIKE '%Diesel%') THEN 'hybrid'
+                        WHEN fuel_types LIKE '%LPG%' OR fuel_types LIKE '%CNG%' OR fuel_types LIKE '%LNG%' THEN 'gas'
+                        ELSE 'other' END AS fuel_group,
+                   coalesce(klasse_hybride_elektrisch_voertuig LIKE 'OVC%', FALSE) AS is_plug_in_hybrid,
+                   {typed_fields}
+            FROM kept
+            WINDOW car AS (PARTITION BY kenteken ORDER BY report_date, report_time)
+            ORDER BY kenteken, report_date, report_time""").to_arrow_table()
+        counts = con.execute("SELECT " + ", ".join(counters[k] for k in counter_keys)
+                             + f" FROM {joined} WHERE {keep} AND {in_range}").fetchall()[0]
+        for key, value in zip(counter_keys, counts):
+            counter_totals[key] += int(value or 0)
+        for name in chunk.column_names:
+            column = chunk.column(name)
+            present[name] = present.get(name, 0) + len(column) - column.null_count
+            if len(column) > column.null_count:
+                extremes = pc.min_max(column).as_py()
+                lowest[name] = extremes["min"] if name not in lowest else min(lowest[name], extremes["min"])
+                highest[name] = extremes["max"] if name not in highest else max(highest[name], extremes["max"])
+        if writer is None:
+            writer = pq.ParquetWriter(temporary, chunk.schema, compression="zstd")
+        writer.write_table(chunk, row_group_size=200_000)
+        rows_written += chunk.num_rows
+        show_progress(task, 3 + number, total_units,
+                      f"cleaning plate range {number + 1} of {len(plate_ranges)}, {rows_written:,} rows done")
+    writer.close()
+    if rows_written != kept_rows:
+        raise RuntimeError(f"clean: wrote {rows_written:,} rows, expected {kept_rows:,}")
+    for (rule, field), changed in counter_totals.items():
+        if changed:
+            record("change values", f"{field}: {rule}", changed, kept_rows, kept_rows, "The row stays, the value becomes missing.")
+    base_columns = [c for c in pq.read_schema(temporary).names if c not in source_fields]
+    record("recompute", "history columns among the kept rows", kept_rows, kept_rows, kept_rows,
+           "inspection_number, days_since_previous_inspection and the previous_ columns now refer to the car's "
+           "previous kept inspection, so a re-test can no longer be mistaken for it.")
+    log(f"clean: typed pass done, {rows_written:,} rows, {(time.time() - started) / 60:.1f} min")
+
+    # --- Step 4. Columns without information are left out: empty for nearly every row, or one value only.
+    dropped = {}
+    for field in source_fields:
+        missing_share = 1 - present.get(field, 0) / kept_rows
+        if missing_share > DROP_COLUMN_IF_MISSING_ABOVE:
+            dropped[field] = f"empty for {100 * missing_share:.2f}% of the rows"
+        elif lowest.get(field) == highest.get(field):
+            dropped[field] = f"the same value in every row ({lowest.get(field)})"
+    kept_columns = base_columns + [f for f in source_fields if f not in dropped]
+    for field, reason in dropped.items():
+        record("leave out column", field, 1, kept_rows, kept_rows, reason)
+    source = pq.ParquetFile(temporary)
+    final_schema = pa.schema([source.schema_arrow.field(c) for c in kept_columns])
+    final_temporary = clean_path.with_name(clean_path.name + ".tmp")
+    with pq.ParquetWriter(final_temporary, final_schema, compression="zstd") as final_writer:
+        for group in range(source.num_row_groups):
+            final_writer.write_table(source.read_row_group(group, columns=kept_columns).select(kept_columns))
+            show_progress(task, 3 + chunks + int(chunks * (group + 1) / source.num_row_groups), total_units,
+                          f"writing the clean file, part {group + 1} of {source.num_row_groups}")
+    os.replace(final_temporary, clean_path)
+    record("result", CLEAN_FILE_NAME, 0, kept_rows, kept_rows,
+           f"{len(kept_columns)} columns, {clean_path.stat().st_size / 1e9:.2f} GB")
+    log(f"clean: {clean_path.name} written, {kept_rows:,} rows, {len(kept_columns)} columns, "
+        f"{clean_path.stat().st_size / 1e9:.2f} GB, {(time.time() - started) / 60:.1f} min")
+
+    # --- Step 5. Tables that describe the clean file. Every number in the documents comes from here.
+    show_progress(task, total_units - 4, total_units, "writing the cleaning log, data dictionary and summary tables")
+    clean = f"read_parquet({sql_path(clean_path)})"
+    log_frame = pd.DataFrame(cleaning_log)
+    log_frame.to_csv(tables_dir / "cleaning_log.csv", index=False)
+
+    types = {field.name: str(field.type) for field in final_schema}
+    targets = ["has_any_record", "has_defect_or_advice", "has_reject_or_repair_advice", "has_reject_point",
+               "has_reject_point_excl_210"]
+    history = [c for c in base_columns if c.startswith("previous_") or c in
+               ("inspection_number", "has_previous_inspection", "days_since_previous_inspection",
+                "is_first_inspection_in_calendar_year")]
+
+    def role_of(column):
+        if column in ("kenteken", "report_date", "report_time"):
+            return "key"
+        if column in targets:
+            return "target variant"
+        if column in ("is_rejected", "apk_valid_until") or column.endswith("_codes") and not column.startswith("previous") \
+                or column in ("defect_rows", "defect_items", "reject_items"):
+            return "outcome of this inspection, never a feature"
+        if column in history:
+            return "history, known before the inspection"
+        return "candidate feature"
+
+    def origin_of(column):
+        if column in source_table:
+            return "RDW " + ("vehicle table m9d7-ebf2" if source_table[column] == "vehicles" else "fuel table 8ys7-d773")
+        if column in ("kenteken", "report_date", "report_time"):
+            return "RDW inspection table sgfe-77wx"
+        return "derived in part_b_analysis.py"
+
+    dictionary = []
+    for column in kept_columns:
+        meaning, unit = COLUMN_NOTES.get(column, (f"RDW field '{display_name.get(column, column)}'", ""))
+        dictionary.append({"column": column, "type": types[column], "meaning": meaning, "unit": unit,
+                           "role": role_of(column), "source": origin_of(column),
+                           "pct_missing": round(100 * (1 - present[column] / kept_rows), 2), "in_clean_file": "yes"})
+    for field, reason in dropped.items():
+        meaning, unit = COLUMN_NOTES.get(field, (f"RDW field '{display_name.get(field, field)}'", ""))
+        dictionary.append({"column": field, "type": "", "meaning": meaning, "unit": unit, "role": "left out: " + reason,
+                           "source": origin_of(field), "pct_missing": round(100 * (1 - present.get(field, 0) / kept_rows), 2),
+                           "in_clean_file": "no"})
+    for field, reason in VEHICLE_FIELDS_NOT_CARRIED.items():
+        dictionary.append({"column": field, "type": "", "meaning": f"RDW field '{display_name.get(field, field)}'",
+                           "unit": "", "role": "left out: " + reason, "source": "RDW vehicle table m9d7-ebf2",
+                           "pct_missing": "", "in_clean_file": "no"})
+    pd.DataFrame(dictionary).to_csv(tables_dir / "data_dictionary.csv", index=False)
+
+    # Missing values by age and by fuel: the evidence for why a value is missing.
+    with_missing = [c for c in kept_columns if c not in base_columns and 0 < present[c] < kept_rows]
+    shares = ", ".join(f"round(100.0 * (1 - count({c}) / count(*)), 2) AS {c}" for c in with_missing)
+    by_group = con.sql(f"""
+        SELECT 'all cars' AS cars, count(*) AS inspections, {shares} FROM {clean}
+        UNION ALL SELECT 'age 0 to 10 years', count(*), {shares} FROM {clean} WHERE vehicle_age_years <= 10
+        UNION ALL SELECT 'age 10 to 20 years', count(*), {shares} FROM {clean} WHERE vehicle_age_years > 10 AND vehicle_age_years <= 20
+        UNION ALL SELECT 'age over 20 years', count(*), {shares} FROM {clean} WHERE vehicle_age_years > 20
+        UNION ALL SELECT 'electric', count(*), {shares} FROM {clean} WHERE fuel_group = 'electric'
+        UNION ALL SELECT 'not electric', count(*), {shares} FROM {clean} WHERE fuel_group <> 'electric'""").df()
+    missing_frame = by_group.set_index("cars").T.reset_index().rename(columns={"index": "column"})
+    missing_frame.to_csv(tables_dir / "missing_values.csv", index=False)
+
+    outliers = []
+    for field in [f for f in OUTLIER_SUMMARY_FIELDS if f in kept_columns]:
+        q1, median, q3, low, high = con.execute(
+            f"SELECT quantile_cont({field}, 0.25), quantile_cont({field}, 0.5), quantile_cont({field}, 0.75), "
+            f"min({field}), max({field}) FROM {clean}").fetchall()[0]
+        lower_fence, upper_fence = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+        below, above, filled = con.execute(
+            f"SELECT count(*) FILTER (WHERE {field} < {lower_fence}), count(*) FILTER (WHERE {field} > {upper_fence}), "
+            f"count({field}) FROM {clean}").fetchall()[0]
+        outliers.append({"column": field, "min": low, "q1": q1, "median": median, "q3": q3, "max": high,
+                         "lower_fence": round(lower_fence, 2), "upper_fence": round(upper_fence, 2),
+                         "below_lower_fence": below, "above_upper_fence": above,
+                         "pct_outside": round(100 * (below + above) / filled, 2)})
+    pd.DataFrame(outliers).to_csv(tables_dir / "outlier_summary.csv", index=False)
+
+    target_shares = ", ".join(f"round(100.0 * avg({t}), 2) AS pct_{t}" for t in targets) \
+        + ", round(100.0 * avg(is_rejected::INTEGER), 2) AS pct_is_rejected"
+    balance = con.sql(f"""
+        SELECT 'all years' AS report_year, count(*) AS inspections, count(DISTINCT kenteken) AS cars,
+               min(report_date) AS first_date, max(report_date) AS last_date, {target_shares} FROM {clean}
+        UNION ALL
+        SELECT CAST(report_year AS VARCHAR), count(*), count(DISTINCT kenteken), min(report_date), max(report_date),
+               {target_shares} FROM {clean} GROUP BY report_year ORDER BY 1""").df()
+    balance.to_csv(tables_dir / "clean_class_balance.csv", index=False)
+
+    sample_path = processed_dir / "clean_inspections_sample.csv"
+    con.execute(f"COPY (SELECT * FROM {clean} USING SAMPLE reservoir({min(CSV_SAMPLE_ROWS, kept_rows)} ROWS) "
+                f"REPEATABLE ({RANDOM_SEED})) TO {sql_path(sample_path)} (HEADER, DELIMITER ',')")
+    con.close()
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+    # --- Step 6. Documents for the group, written from the numbers above.
+    show_progress(task, total_units - 1, total_units, "writing CLEANING_LOG.md and HANDOFF.md")
+    fingerprint = file_sha256(clean_path)
+    shown = [{"Step": r["step"], "Action": r["action"], "Rule": r["rule"], "Affected": r["affected"],
+              "Rows before": r["rows_before"], "Rows after": r["rows_after"], "Why": r["note"]}
+             for r in cleaning_log if r["action"] != "leave out column"]
+    left_out = [{"Column": field, "Reason": reason} for field, reason in dropped.items()]
+    (docs_dir / "CLEANING_LOG.md").write_text("\n".join([
+        "# CLEANING_LOG", "",
+        "Written by `build_clean_file()` in `part_b_analysis.py`. Do not edit by hand. The same steps are in",
+        "`outputs/tables/cleaning_log.csv`. All rules sit in the configuration block at the top of the code.", "",
+        f"Input: `data/processed/inspections_joined.parquet`, {joined_rows:,} rows.",
+        f"Output: `data/processed/{CLEAN_FILE_NAME}`, {kept_rows:,} rows, {len(kept_columns)} columns.", "",
+        "## Steps in order", "",
+        "\"Affected\" is the number of rows removed, or the number of values changed for a value rule.", "",
+        markdown_table(shown, ["Step", "Action", "Rule", "Affected", "Rows before", "Rows after", "Why"]), "",
+        "## Columns left out because they carry no information", "",
+        f"A column is left out when it is empty for more than {100 * DROP_COLUMN_IF_MISSING_ABOVE:.0f}% of the kept rows",
+        "or holds one value only. They remain in `data/raw/` and in the joined table.", "",
+        markdown_table(left_out, ["Column", "Reason"]), "",
+        "## Columns left out because they would leak information", "",
+        "The vehicle table shows each car as it is today, not as it was on the inspection date.", "",
+        markdown_table([{"Column": f, "Reason": r} for f, r in VEHICLE_FIELDS_NOT_CARRIED.items()], ["Column", "Reason"]),
+        "",
+    ]) + "\n")
+    summary = {"rows": kept_rows, "columns": len(kept_columns), "megabytes": round(clean_path.stat().st_size / 1e6, 1),
+               "sha256": fingerprint, "joined_rows": joined_rows, "dropped_columns": len(dropped),
+               "cleaning_log": cleaning_log, "balance": balance, "missing": missing_frame, "outliers": outliers,
+               "kept_columns": kept_columns, "sample_rows": min(CSV_SAMPLE_ROWS, kept_rows),
+               "sample_megabytes": round(sample_path.stat().st_size / 1e6, 1)}
+    write_handoff(summary, docs_dir)
+    if update_data_version and (RAW_DIR / "_pull_manifest.json").exists():
+        write_data_version(json.loads((RAW_DIR / "_pull_manifest.json").read_text()))
+    show_progress(task, total_units, total_units, f"finished: {kept_rows:,} rows, {len(kept_columns)} columns",
+                  state="finished")
+    log(f"clean: done in {(time.time() - started) / 60:.1f} min")
+    return summary
+
+
+def write_handoff(summary, docs_dir):
+    """HANDOFF.md tells the modelling stage what the clean file is and how to use it."""
+    balance = summary["balance"]
+    overall = balance[balance["report_year"] == "all years"].iloc[0]
+    years = balance[balance["report_year"] != "all years"]
+    year_rows = [{"Year": r["report_year"], "Inspections": int(r["inspections"]), "From": str(r["first_date"])[:10],
+                  "To": str(r["last_date"])[:10], "With a reject point (%)": r["pct_has_reject_point"]}
+                 for _, r in years.iterrows()]
+    removed = [{"Rule": r["rule"], "Rows removed": r["affected"], "Why": r["note"]}
+               for r in summary["cleaning_log"] if r["action"] == "remove rows"]
+    missing = summary["missing"].set_index("column")
+    young, middle, old = "age 0 to 10 years", "age 10 to 20 years", "age over 20 years"
+
+    def m(column, group):
+        return missing.loc[column, group] if column in missing.index else "n/a"
+    lines = [
+        "# HANDOFF", "",
+        "For the modelling stage. Written by `part_b_analysis.py`, so every number here comes from the code.", "",
+        "## The file", "",
+        f"- `data/processed/{CLEAN_FILE_NAME}`: {summary['rows']:,} rows, {summary['columns']} columns, "
+        f"{summary['megabytes']:,} MB.",
+        f"- SHA-256: `{summary['sha256']}`",
+        "- One row is one periodic APK inspection of one passenger car. The key is `kenteken`, `report_date`, `report_time`.",
+        f"- `data/processed/clean_inspections_sample.csv`: a random {summary['sample_rows']:,} rows of the same file "
+        f"({summary['sample_megabytes']} MB, seed {RANDOM_SEED}), for a quick look. Model on the Parquet file.",
+        "- Column meanings, types, units and missing shares are in `outputs/tables/data_dictionary.csv`.", "",
+        "Load it in Python with",
+        "", "```python", "import pandas as pd",
+        f"columns = [\"kenteken\", \"report_date\", \"has_reject_point\", \"vehicle_age_years\", \"merk\", \"fuel_group\"]",
+        f"data = pd.read_parquet(\"data/processed/{CLEAN_FILE_NAME}\", columns=columns)", "```", "",
+        f"The file has {summary['rows'] / 1e6:.1f} million rows. Read only the columns you need, or model on a random sample of cars and",
+        "state its size in the report.", "",
+        "## What was removed", "",
+        f"The joined table had {summary['joined_rows']:,} rows. These rules removed rows, in this order.", "",
+        markdown_table(removed, ["Rule", "Rows removed", "Why"]), "",
+        "No row filter is left for you to apply. `is_first_inspection_in_calendar_year` is there if you want the",
+        "stricter rule of one inspection per car per calendar year. It also drops real inspections of cars that",
+        "were tested twice in one year, so it is not the default.", "",
+        "## Target", "",
+        "Five variants of the target are in the file, so the group can choose and can test the others.", "",
+        markdown_table([
+            {"Column": "has_any_record", "Positive class means": "any defect, advice or remark row", "Positive (%)": overall["pct_has_any_record"]},
+            {"Column": "has_defect_or_advice", "Positive class means": "a reject point, repair advice or advisory", "Positive (%)": overall["pct_has_defect_or_advice"]},
+            {"Column": "has_reject_or_repair_advice", "Positive class means": "a reject point or repair advice", "Positive (%)": overall["pct_has_reject_or_repair_advice"]},
+            {"Column": "has_reject_point", "Positive class means": "at least one defect that must be repaired to pass", "Positive (%)": overall["pct_has_reject_point"]},
+            {"Column": "has_reject_point_excl_210", "Positive class means": "the same, not counting tyre pressure", "Positive (%)": overall["pct_has_reject_point_excl_210"]},
+        ], ["Column", "Positive class means", "Positive (%)"]), "",
+        "A reject point is any code other than AC (advisory), RA (repair advice) and OP (remark).",
+        f"`is_rejected` ({overall['pct_is_rejected']}% of rows) marks a formal rejection. Most cars with a reject point",
+        "are repaired during the inspection and pass.", "",
+        "## Columns you must not use as features", "",
+        "- `is_rejected`, `apk_valid_until`, `defect_rows`, `defect_items`, `reject_codes`, `reject_items`,",
+        "  `reject_codes_excl_210`, `repair_advice_codes`, `advisory_codes`, `remark_codes` and the other target",
+        "  variants. They are outcomes of the same inspection.",
+        "- `kenteken` identifies the car. Use it to group, never as a feature.",
+        "- The `previous_` columns, `inspection_number` and `days_since_previous_inspection` are safe. They describe",
+        "  the car's earlier inspection, which is known when the car is booked in.", "",
+        "## Train and test", "",
+        "The same car appears more than once. Either split by time or keep all rows of a car on one side",
+        "(`GroupShuffleSplit` or `GroupKFold` on `kenteken`), otherwise the test set contains cars the model has seen.", "",
+        markdown_table(year_rows, ["Year", "Inspections", "From", "To", "With a reject point (%)"]), "",
+        "A time split that works: train on 2024 and 2025, test on 2026. History columns are empty for a car's first",
+        "inspection in the file (`has_previous_inspection` is False).", "",
+        "## Missing values", "",
+        "Missing values are left missing. Nothing was imputed, scaled or encoded, because those steps learn from the",
+        "data and belong inside the model pipeline, fitted on the training rows only (an sklearn `Pipeline` with a",
+        "`ColumnTransformer`). `outputs/tables/missing_values.csv` shows the missing share per column for all cars,",
+        "by age and for electric cars. The main patterns, and a sensible default per group of columns:", "",
+        "| Columns | Missing for whom (share missing) | Default in the pipeline |",
+        "|---|---|---|",
+        f"| `catalogusprijs` | Recorded for newer cars only: {m('catalogusprijs', young)}% up to 10 years old, "
+        f"{m('catalogusprijs', middle)}% from 10 to 20, {m('catalogusprijs', old)}% over 20. Depends on age, which is "
+        "observed (MAR) | Median imputation with `add_indicator=True`. Dropping the rows would remove the old cars |",
+        f"| `bruto_bpm` | {m('bruto_bpm', 'electric')}% for electric cars, {m('bruto_bpm', 'not electric')}% for the "
+        "others, no clear age pattern | Median with an indicator, or leave out |",
+        f"| `aantal_cilinders`, `cilinderinhoud`, `nettomaximumvermogen`, `geluidsniveau_stationair`, "
+        f"`toerental_geluidsniveau` | Electric cars have no combustion engine: {m('cilinderinhoud', 'electric')}% for "
+        f"electric cars, {m('cilinderinhoud', 'not electric')}% for the others (cilinderinhoud). Missing by "
+        "construction | Impute 0 or the median and keep `fuel_group` in the model |",
+        f"| `brandstofverbruik_gecombineerd`, `co2_uitstoot_gecombineerd` | Empty for electric cars and for "
+        f"{m('brandstofverbruik_gecombineerd', young)}% of cars up to 10 years old (fuel consumption) | "
+        "Median with an indicator |",
+        f"| `lengte`, `breedte`, `hoogte_voertuig` | Recorded mainly for newer cars. `lengte` is empty for "
+        f"{m('lengte', young)}%, {m('lengte', middle)}% and {m('lengte', old)}% of the three age groups | "
+        "Leave out, or median with an indicator |",
+        f"| `zuinigheidsclassificatie` | {m('zuinigheidsclassificatie', 'electric')}% for electric cars, "
+        f"{m('zuinigheidsclassificatie', young)}% up to 10 years, {m('zuinigheidsclassificatie', old)}% over 20 | "
+        "Treat missing as its own category |",
+        f"| `uitlaatemissieniveau`, `type`, the type-approval fields | More often empty for old cars: "
+        f"{m('uitlaatemissieniveau', old)}% over 20 years against {m('uitlaatemissieniveau', young)}% up to 10 "
+        "(uitlaatemissieniveau) | Treat missing as its own category |",
+        f"| Towing fields (`maximum_trekken_massa_geremd` and similar) | {m('maximum_trekken_massa_geremd', 'all cars')}% "
+        f"overall and {m('maximum_trekken_massa_geremd', 'electric')}% for electric cars | An indicator for "
+        "\"has a towing mass\" is more useful than the number |",
+        f"| WLTP and electric fields (`emissie_co2_gecombineerd_wltp` and similar) | Exist for newer cars or cars "
+        f"with a plug only: {m('emissie_co2_gecombineerd_wltp', 'all cars')}% empty overall | Leave out, or use only "
+        "in a model for those cars |",
+        "| Fields missing for well under 1% of rows | No pattern looked for (treated as MCAR) | Median or most "
+        "frequent value |", "",
+        "## Encoding", "",
+        "- Nominal: `merk`, `inrichting`, `eerste_kleur`, `fuel_group`, `brandstof_omschrijving`. One-hot encode.",
+        "  `merk` has a long tail, so group rare brands into \"other\" inside the pipeline.",
+        "- High cardinality: `handelsbenaming` (model name), `type`, `variant`, `uitvoering`. Leave out at first.",
+        "- Ordinal: `zuinigheidsclassificatie` (A to G), `uitlaatemissieniveau` (Euro standard).",
+        "- Numeric and skewed: `catalogusprijs`, `bruto_bpm`. A log transform helps logistic regression.",
+        "- `massa_rijklaar` is `massa_ledig_voertuig` plus 100 kg. Use one of them.", "",
+        "## Outliers", "",
+        "Impossible values were set to missing (see CLEANING_LOG.md). Extreme but possible values were kept.",
+        "`outputs/tables/outlier_summary.csv` lists the IQR fences and how many values fall outside them. Capping or",
+        "a log transform is a modelling choice and must be fitted on the training rows.", "",
+        "## Known limits of the data", "",
+        "- RDW keeps inspection reports only for cars that are still registered. Reports of cars that left the",
+        "  register are gone, so older inspections may under-represent cars in poor condition.",
+        "- Cars too young for a first APK are not in the data.",
+        "- The vehicle fields describe the car as it is today. Fields that change after an inspection were left out.",
+        "- The inspecting garage is not in the data, and garages that inspect also repair.",
+        "- There is no mileage.", "",
+        "## If you need more", "",
+        "- `data/processed/inspections_joined.parquet` has every report before cleaning, with the flags used above.",
+        "- `data/raw/` has the five RDW tables exactly as pulled, including the individual defect codes per inspection.",
+        "- To change a cleaning rule, edit the configuration block in `part_b_analysis.py` and run",
+        "  `python part_b_analysis.py --clean`.", "",
+    ]
+    (docs_dir / "HANDOFF.md").write_text("\n".join(lines) + "\n")
 
 
 # =============================================================================
@@ -865,6 +1553,7 @@ def main():
     parser.add_argument("--pull", action="store_true", help="download the raw data from the RDW API")
     parser.add_argument("--smoke-test", action="store_true", help="tiny test download into data/raw_smoke_test")
     parser.add_argument("--join", action="store_true", help="rebuild the joined table from data/raw")
+    parser.add_argument("--clean", action="store_true", help="rebuild the clean file from the joined table")
     arguments = parser.parse_args()
     if arguments.smoke_test:
         pull_raw_layer(raw_dir=DATA_DIR / "raw_smoke_test", smoke_test=True)
@@ -878,6 +1567,10 @@ def main():
         result = build_joined_table()
         for name in ("funnel", "class_balance", "gaps"):
             print(f"\n{name}\n{result[name].to_string(index=False)}")
+    if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.clean:
+        summary = build_clean_file()
+        print(f"\nclean file: {summary['rows']:,} rows, {summary['columns']} columns, {summary['megabytes']} MB")
+        print(summary["balance"].to_string(index=False))
 
 
 if __name__ == "__main__":

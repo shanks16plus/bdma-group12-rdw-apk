@@ -8,8 +8,8 @@ Written by `part_b_analysis.py`. Do not edit by hand.
 - Source: RDW open data, https://opendata.rdw.nl, licence CC0
 - Every column of every table is stored as text, exactly as the API sends it.
 - RDW refreshes these tables every morning and removes reports of vehicles that
-  left the register, so a fresh pull will not match exactly. The files shared in
-  the group OneDrive are the single source of truth.
+  left the register, so a fresh pull will not match exactly. The files in the shared
+  group folder are the single source of truth.
 
 ## Raw layer (`data/raw/`)
 
@@ -49,4 +49,11 @@ Base URL `https://opendata.rdw.nl/resource/<dataset id>.json`. Parameters as sen
 
 - count before the pull: `{"$select": "count(*) AS row_count"}`
 - rows: `{"$order": "gebrek_identificatie", "$limit": 50000}`
+
+## Processed layer (`data/processed/`)
+
+| File | Rows | Columns | MB | SHA-256 |
+|---|---:|---:|---:|---|
+| inspections_joined.parquet | 20,975,094 | 137 | 915.0 | `6afe2b62305b12c4ff67b6c7cd2179c4b76b03f22b811b450bf7b741486809b9` |
+| clean_inspections.parquet | 20,444,989 | 97 | 912.7 | `51280296ee06d110c8a4c8b77b7501a9c5ae0f0a1cff9d10c998983d2a0c1b8d` |
 
