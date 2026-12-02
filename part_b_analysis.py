@@ -1776,11 +1776,382 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
 # =============================================================================
 # 4. Predictive models, at least 3 (Role 2)
 # =============================================================================
+# Question: can we tell, before a car is inspected, whether it will get at least one
+# reject point at its APK (target: has_reject_point, about 41% of inspections)?
+#
+# Set-up in one paragraph, so the report and the code say the same thing:
+#   - TRAIN = inspections in 2025, TEST = inspections in 2026. Training on the past and
+#     testing on the future is how a garage would actually use the model.
+#   - On top of that, train and test hold DIFFERENT cars. Every plate gets a fixed
+#     bucket 0-99 from an md5 hash; buckets 0-11 go to train, 50-55 to test. A car seen
+#     in training can therefore never show up in the test set, so the test score is not
+#     helped by the model "remembering" a car.
+#   - The buckets also act as the sample: about 12% of cars for training and 6% for
+#     testing (~0.8M and ~0.4M rows). That keeps the run to a few minutes on an 8 GB
+#     laptop. The full file has ~20M rows and is read in batches, never in one go.
+#   - Features: only the group's DEFAULT_NUMERIC_FEATURES + DEFAULT_CATEGORICAL_FEATURES
+#     (known when the car is booked in). Outcome columns are checked out below.
+#   - Models: an age-only baseline plus three real models (logistic regression,
+#     a depth-6 decision tree, gradient boosting). Every model must beat the baseline
+#     to be worth anything.
+
+MODEL_TARGET = "has_reject_point"
+MODEL_FEATURES = DEFAULT_NUMERIC_FEATURES + DEFAULT_CATEGORICAL_FEATURES
+
+# Columns that describe the outcome of THIS inspection (or are the plate itself). Using any
+# of them as a feature would be leakage: the model would see the answer. HANDOFF.md lists them.
+NEVER_USE_AS_FEATURES = [
+    "kenteken", "is_rejected", "apk_valid_until", "defect_rows", "defect_items", "reject_codes",
+    "reject_items", "reject_codes_excl_210", "repair_advice_codes", "advisory_codes", "remark_codes",
+    "has_any_record", "has_defect_or_advice", "has_reject_or_repair_advice", "has_reject_point",
+    "has_reject_point_excl_210",
+]
+
+TRAIN_YEAR = 2025
+TEST_YEAR = 2026
+TRAIN_CAR_BUCKETS = range(0, 12)   # 12% of cars, their 2025 inspections
+TEST_CAR_BUCKETS = range(50, 56)   # 6% of OTHER cars, their 2026 inspections
+MODEL_BATCH_ROWS = 500_000         # rows read from the Parquet file at a time
+PERMUTATION_SAMPLE_ROWS = 50_000   # test rows used for permutation importance (it is slow)
+
+# Read only for the error analysis in section 5, never given to a model.
+ERROR_ANALYSIS_COLUMNS = ["has_previous_inspection", "fuel_group", "vehicle_age_years"]
+
+
+def car_bucket(plates):
+    """Give every plate a fixed number 0-99 (md5 hash), so the sample is the same on every
+    laptop and on every run, and all inspections of one car land in the same bucket."""
+    import numpy as np
+
+    return np.fromiter((int(hashlib.md5(plate.encode()).hexdigest()[:8], 16) % 100 for plate in plates),
+                       dtype="int16", count=len(plates))
+
+
+def load_model_data(clean_path=None):
+    """Read the clean file in batches and keep only the train and test cars.
+
+    Only the columns the models need are read, and rows outside 2025-2026 are dropped
+    before they are turned into pandas, so memory stays low."""
+    import numpy as np
+
+    clean_path = PROCESSED_DIR / CLEAN_FILE_NAME if clean_path is None else Path(clean_path)
+    leaked = sorted(set(MODEL_FEATURES) & set(NEVER_USE_AS_FEATURES))
+    assert not leaked, f"outcome columns in the feature list: {leaked}"
+    columns = list(dict.fromkeys(["kenteken", "report_year", MODEL_TARGET] + MODEL_FEATURES + ERROR_ANALYSIS_COLUMNS))
+    train_parts, test_parts = [], []
+    parquet_file = pq.ParquetFile(clean_path)
+    log(f"Models: reading {parquet_file.metadata.num_rows:,} rows from {clean_path.name} in batches")
+    for batch in parquet_file.iter_batches(batch_size=MODEL_BATCH_ROWS, columns=columns):
+        in_years = pc.is_in(batch.column("report_year"), value_set=pa.array([TRAIN_YEAR, TEST_YEAR], pa.int16()))
+        batch = batch.filter(in_years)
+        if batch.num_rows == 0:
+            continue
+        frame = batch.to_pandas()
+        bucket = car_bucket(frame["kenteken"].tolist())
+        is_train = (frame["report_year"] == TRAIN_YEAR).to_numpy() & np.isin(bucket, list(TRAIN_CAR_BUCKETS))
+        is_test = (frame["report_year"] == TEST_YEAR).to_numpy() & np.isin(bucket, list(TEST_CAR_BUCKETS))
+        train_parts.append(frame[is_train])
+        test_parts.append(frame[is_test])
+    train = pd.concat(train_parts, ignore_index=True)
+    test = pd.concat(test_parts, ignore_index=True)
+    shared_cars = set(train["kenteken"]) & set(test["kenteken"])
+    assert not shared_cars, f"{len(shared_cars)} cars are in both train and test"
+    log(f"Models: train {len(train):,} rows ({TRAIN_YEAR}), test {len(test):,} rows ({TEST_YEAR}), no shared cars")
+    return train, test
+
+
+def build_tree_preprocessor(categories_as="codes"):
+    """Preprocessing for the tree models, next to the group's build_preprocessor().
+
+    Trees don't need scaling, and scikit-learn trees can handle missing numbers themselves
+    (they learn which side of a split a missing value should go). So numbers stay in their
+    real units, which also makes the decision tree's rules readable ("age > 12.3 years"
+    instead of "age > 0.8 standard deviations").
+      categories_as="codes":   each category becomes one integer, for gradient boosting,
+                               which then treats the column as a real category (native support).
+      categories_as="one_hot": the group's one-hot encoding, for the single decision tree,
+                               so its rules name the brand or body type instead of a code."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.impute import SimpleImputer
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder
+
+    numbers = FunctionTransformer(as_numbers, feature_names_out="one-to-one")
+    if categories_as == "codes":
+        encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1,
+                                 min_frequency=RARE_CATEGORY_SHARE)
+    else:
+        encoder = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=RARE_CATEGORY_SHARE,
+                                sparse_output=False)
+    categories = Pipeline([
+        ("fill_with_label", SimpleImputer(strategy="constant", fill_value="missing")),
+        ("encode", encoder),
+    ])
+    return ColumnTransformer([("numbers", numbers, DEFAULT_NUMERIC_FEATURES),
+                              ("categories", categories, DEFAULT_CATEGORICAL_FEATURES)],
+                             verbose_feature_names_out=False)
+
+
+def build_models():
+    """The baseline and the three models, each as one pipeline (preprocessing + model), so
+    the preprocessing is learned on the training data only and reused unchanged on test."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+    from sklearn.tree import DecisionTreeClassifier
+
+    is_category = [False] * len(DEFAULT_NUMERIC_FEATURES) + [True] * len(DEFAULT_CATEGORICAL_FEATURES)
+    return {
+        # 0. Baseline: age is the obvious driver of defects. A model that can't beat
+        #    "older cars fail more" adds nothing.
+        "baseline_age_only": Pipeline([
+            ("prep", ColumnTransformer([("age", SimpleImputer(strategy="median"), ["vehicle_age_years"])])),
+            ("model", LogisticRegression(max_iter=1000)),
+        ]),
+        # 1. Logistic regression on the group's preprocessing: one weight per feature,
+        #    easy to explain, but it assumes each feature pushes the risk in one straight line.
+        "logistic_regression": Pipeline([
+            ("prep", build_preprocessor()),
+            ("model", LogisticRegression(max_iter=2000)),
+        ]),
+        # 2. Decision tree, at most 6 questions deep and at least 2,000 inspections per leaf,
+        #    so the rules stay short enough for a garage manager to read.
+        "decision_tree": Pipeline([
+            ("prep", build_tree_preprocessor(categories_as="one_hot")),
+            ("model", DecisionTreeClassifier(max_depth=6, min_samples_leaf=2000, random_state=RANDOM_SEED)),
+        ]),
+        # 3. Gradient boosting: hundreds of small trees, each fixing the errors of the ones
+        #    before. Catches curved effects (age) and combinations (age x brand). Early
+        #    stopping holds back 10% of train and stops adding trees when that stops improving.
+        "gradient_boosting": Pipeline([
+            ("prep", build_tree_preprocessor(categories_as="codes")),
+            ("model", HistGradientBoostingClassifier(
+                max_iter=400, learning_rate=0.08, max_leaf_nodes=63, min_samples_leaf=200,
+                categorical_features=is_category, early_stopping=True, validation_fraction=0.1,
+                random_state=RANDOM_SEED)),
+        ]),
+    }
+
+
+def fit_models(train):
+    """Fit every model on the training cars and note how long each one took."""
+    features, target = train[MODEL_FEATURES], train[MODEL_TARGET].to_numpy()
+    fitted, fit_seconds = {}, {}
+    for name, model in build_models().items():
+        started = time.time()
+        model.fit(features, target)
+        fitted[name], fit_seconds[name] = model, round(time.time() - started, 1)
+        log(f"Models: fitted {name} in {fit_seconds[name]} s")
+    return fitted, fit_seconds
 
 
 # =============================================================================
 # 5. Evaluation and final model choice (Role 2)
 # =============================================================================
+# All scores are on the 2026 inspections of cars the models never saw.
+#   AUC      = how well the model ranks risky cars above safe ones (0.5 = coin flip).
+#   PR-AUC   = the same idea, but only looking at how well it finds the cars WITH a reject point.
+#   Log loss and Brier = how good the predicted probabilities are as probabilities.
+#   Accuracy / precision / recall at a threshold = what a garage would see if it acted on it.
+# Two thresholds: 0.5 (the default) and the reject-point rate in TRAIN (~0.415), which flags
+# every car that is riskier than an average car. Accuracy alone flatters every model:
+# always saying "no reject point" already scores ~0.59.
+
+
+def threshold_scores(actual, probability, threshold):
+    """Accuracy, precision and recall if every car at or above the threshold is flagged."""
+    from sklearn.metrics import accuracy_score, precision_score, recall_score
+
+    flagged = (probability >= threshold).astype(int)
+    return {"threshold": round(float(threshold), 3), "accuracy": accuracy_score(actual, flagged),
+            "precision": precision_score(actual, flagged, zero_division=0),
+            "recall": recall_score(actual, flagged), "flagged_share": float(flagged.mean())}
+
+
+def score_models(fitted, test, train_positive_rate):
+    """Predict the test cars with every model and compute the metrics above."""
+    from sklearn.metrics import average_precision_score, brier_score_loss, log_loss, roc_auc_score
+
+    actual = test[MODEL_TARGET].to_numpy()
+    scores, probabilities = {}, {}
+    for name, model in fitted.items():
+        probability = model.predict_proba(test[MODEL_FEATURES])[:, 1]
+        probabilities[name] = probability
+        scores[name] = {
+            "auc": roc_auc_score(actual, probability),
+            "pr_auc": average_precision_score(actual, probability),
+            "log_loss": log_loss(actual, probability),
+            "brier": brier_score_loss(actual, probability),
+            "at_0.5": threshold_scores(actual, probability, 0.5),
+            "at_train_rate": threshold_scores(actual, probability, train_positive_rate),
+        }
+        log(f"Models: {name} test AUC {scores[name]['auc']:.3f}")
+    return scores, probabilities
+
+
+def model_comparison_table(scores, fit_seconds):
+    """One row per model: the table that goes into section 5 of the report."""
+    rows = []
+    for name, score in scores.items():
+        rows.append({"model": name, "auc": score["auc"], "pr_auc": score["pr_auc"],
+                     "log_loss": score["log_loss"], "brier": score["brier"],
+                     "accuracy_at_0.5": score["at_0.5"]["accuracy"],
+                     "precision_at_0.5": score["at_0.5"]["precision"],
+                     "recall_at_0.5": score["at_0.5"]["recall"],
+                     "threshold_train_rate": score["at_train_rate"]["threshold"],
+                     "precision_at_train_rate": score["at_train_rate"]["precision"],
+                     "recall_at_train_rate": score["at_train_rate"]["recall"],
+                     "flagged_share_at_train_rate": score["at_train_rate"]["flagged_share"],
+                     "fit_seconds": fit_seconds[name]})
+    return pd.DataFrame(rows).round(4)
+
+
+def feature_importance_table(model, test):
+    """Permutation importance: shuffle one feature at a time and see how much the AUC drops.
+    It works for any model and is measured on unseen cars, so it shows what the model
+    actually relies on, not just what it happened to split on. 50k rows keep it quick."""
+    import numpy as np
+    from sklearn.inspection import permutation_importance
+
+    rows = np.random.default_rng(RANDOM_SEED).choice(len(test), size=min(PERMUTATION_SAMPLE_ROWS, len(test)),
+                                                     replace=False)
+    result = permutation_importance(model, test[MODEL_FEATURES].iloc[rows], test[MODEL_TARGET].to_numpy()[rows],
+                                    scoring="roc_auc", n_repeats=3, random_state=RANDOM_SEED, n_jobs=1)
+    return (pd.DataFrame({"feature": MODEL_FEATURES, "auc_drop": result.importances_mean,
+                          "auc_drop_sd": result.importances_std})
+            .sort_values("auc_drop", ascending=False).round(4))
+
+
+def logit_coefficient_table(model, top=25):
+    """Biggest logistic-regression weights. Numbers are scaled, so weights compare across
+    features: a positive weight raises the risk, a negative one lowers it."""
+    names = model.named_steps["prep"].get_feature_names_out()
+    weights = pd.DataFrame({"feature": names, "coefficient": model.named_steps["model"].coef_[0]})
+    return weights.reindex(weights["coefficient"].abs().sort_values(ascending=False).index).head(top).round(4)
+
+
+def decision_tree_rules(model, depth=3):
+    """The top levels of the decision tree as plain if-then rules, for the report."""
+    from sklearn.tree import export_text
+
+    names = list(model.named_steps["prep"].get_feature_names_out())
+    return export_text(model.named_steps["model"], feature_names=names, max_depth=depth, decimals=2)
+
+
+def errors_by_group_table(test, probability):
+    """Where the chosen model is weak: AUC and actual vs predicted rate per age group,
+    fuel type and whether the car has an earlier inspection in the file."""
+    from sklearn.metrics import roc_auc_score
+
+    frame = test[ERROR_ANALYSIS_COLUMNS].copy()
+    frame["actual"], frame["predicted"] = test[MODEL_TARGET].to_numpy(), probability
+    frame["age_group"] = pd.cut(frame["vehicle_age_years"], [0, 4, 8, 12, 16, 20, 100],
+                                labels=["<4", "4-8", "8-12", "12-16", "16-20", "20+"], right=False)
+    rows = []
+    for column in ["age_group", "fuel_group", "has_previous_inspection"]:
+        for level, group in frame.groupby(column, observed=True):
+            if len(group) < 500 or group["actual"].nunique() < 2:
+                continue  # too small to say anything
+            rows.append({"by": column, "level": str(level), "rows": len(group),
+                         "actual_rate": group["actual"].mean(), "predicted_rate": group["predicted"].mean(),
+                         "auc": roc_auc_score(group["actual"], group["predicted"])})
+    return pd.DataFrame(rows).round(4)
+
+
+def calibration_table(test, probability):
+    """Split the test cars into ten equal groups by predicted risk and compare the predicted
+    rate with the actual rate in each. If they match, the probabilities can be read as rates."""
+    frame = pd.DataFrame({"actual": test[MODEL_TARGET].to_numpy(), "predicted": probability})
+    frame["decile"] = pd.qcut(frame["predicted"], 10, labels=False, duplicates="drop") + 1
+    return (frame.groupby("decile").agg(rows=("actual", "size"), predicted_rate=("predicted", "mean"),
+                                        actual_rate=("actual", "mean")).reset_index().round(4))
+
+
+def plot_roc_curves(test, probabilities, scores, path):
+    """All ROC curves in one figure: the further a curve bends to the top left, the better."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import roc_curve
+
+    actual = test[MODEL_TARGET].to_numpy()
+    figure, axis = plt.subplots(figsize=(6, 5))
+    for name, probability in probabilities.items():
+        false_positive_rate, true_positive_rate, _ = roc_curve(actual, probability)
+        axis.plot(false_positive_rate, true_positive_rate, label=f"{name} (AUC {scores[name]['auc']:.3f})")
+    axis.plot([0, 1], [0, 1], "k--", linewidth=0.8)
+    axis.set_xlabel("False positive rate")
+    axis.set_ylabel("True positive rate")
+    axis.set_title(f"ROC on {TEST_YEAR} inspections of unseen cars")
+    axis.legend(fontsize=8)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def run_models(clean_path=None):
+    """Sections 4 and 5 in one go: load and split, fit, evaluate, pick the final model,
+    and save every table and figure the report needs (all file names start with role2_)."""
+    import sklearn
+
+    started = time.time()
+    clean_path = PROCESSED_DIR / CLEAN_FILE_NAME if clean_path is None else Path(clean_path)
+    if not clean_path.exists():
+        log(f"Models: {clean_path} not found. Put {CLEAN_FILE_NAME} in data/processed/ (see README).")
+        return None
+    OUTPUT_TABLES_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+
+    train, test = load_model_data(clean_path)
+    train_positive_rate = float(train[MODEL_TARGET].mean())
+    sample = {
+        "train_rows": len(train), "train_cars": int(train["kenteken"].nunique()),
+        "test_rows": len(test), "test_cars": int(test["kenteken"].nunique()),
+        "train_positive_rate": train_positive_rate, "test_positive_rate": float(test[MODEL_TARGET].mean()),
+    }
+    fitted, fit_seconds = fit_models(train)
+    scores, probabilities = score_models(fitted, test, train_positive_rate)
+
+    # Final model: the highest test AUC, because the stakeholder use is ranking cars by risk.
+    best = max(scores, key=lambda name: scores[name]["auc"])
+    log(f"Models: best model is {best} (AUC {scores[best]['auc']:.3f} vs "
+        f"{scores['baseline_age_only']['auc']:.3f} for the age-only baseline)")
+
+    model_comparison_table(scores, fit_seconds).to_csv(OUTPUT_TABLES_DIR / "role2_model_comparison.csv", index=False)
+    log("Models: permutation importance for the best model (the slowest step)")
+    feature_importance_table(fitted[best], test).to_csv(OUTPUT_TABLES_DIR / "role2_feature_importance_best.csv",
+                                                        index=False)
+    logit_coefficient_table(fitted["logistic_regression"]).to_csv(
+        OUTPUT_TABLES_DIR / "role2_logit_top_coefficients.csv", index=False)
+    (OUTPUT_TABLES_DIR / "role2_decision_tree_rules.txt").write_text(decision_tree_rules(fitted["decision_tree"]))
+    errors_by_group_table(test, probabilities[best]).to_csv(OUTPUT_TABLES_DIR / "role2_errors_by_group_best.csv",
+                                                            index=False)
+    calibration_table(test, probabilities[best]).to_csv(OUTPUT_TABLES_DIR / "role2_calibration_deciles_best.csv",
+                                                        index=False)
+    plot_roc_curves(test, probabilities, scores, OUTPUT_FIGURES_DIR / "role2_roc_curves.png")
+
+    results = {
+        "target": MODEL_TARGET,
+        "features": MODEL_FEATURES,
+        "never_used_as_features": NEVER_USE_AS_FEATURES,
+        "split_rule": (f"train = {TRAIN_YEAR} inspections of cars in md5 plate-hash buckets "
+                       f"{TRAIN_CAR_BUCKETS.start}-{TRAIN_CAR_BUCKETS.stop - 1}; test = {TEST_YEAR} inspections of "
+                       f"cars in buckets {TEST_CAR_BUCKETS.start}-{TEST_CAR_BUCKETS.stop - 1} (bucket = first 8 hex "
+                       f"digits of md5(kenteken) mod 100), so no car is in both"),
+        "sample": sample,
+        "best_model": best,
+        "best_model_rule": "highest AUC on the test cars",
+        "models": {name: {**scores[name], "fit_seconds": fit_seconds[name]} for name in scores},
+        "random_seed": RANDOM_SEED,
+        "scikit_learn_version": sklearn.__version__,
+        "run_seconds": round(time.time() - started),
+    }
+    (OUTPUT_TABLES_DIR / "role2_results.json").write_text(json.dumps(results, indent=1, default=float))
+    log(f"Models: done in {results['run_seconds']} s, tables in {OUTPUT_TABLES_DIR}, figure in {OUTPUT_FIGURES_DIR}")
+    return results
 
 
 def main():
@@ -1790,9 +2161,16 @@ def main():
     parser.add_argument("--join", action="store_true", help="rebuild the joined table from data/raw")
     parser.add_argument("--clean", action="store_true", help="rebuild the clean file from the joined table")
     parser.add_argument("--summary", action="store_true", help="rewrite RESULTS_SUMMARY.md from the tables")
+    parser.add_argument("--models", action="store_true",
+                        help="fit and evaluate the Role 2 models from data/processed/clean_inspections.parquet")
     arguments = parser.parse_args()
     if arguments.smoke_test:
         pull_raw_layer(raw_dir=DATA_DIR / "raw_smoke_test", smoke_test=True)
+        return
+    if arguments.models:
+        # Needs only the clean Parquet file, not the raw layer, so it runs before the
+        # _pull_manifest.json check below.
+        run_models()
         return
     if REBUILD_FROM_API or arguments.pull:
         pull_raw_layer()
