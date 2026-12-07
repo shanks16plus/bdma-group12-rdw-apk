@@ -1065,6 +1065,13 @@ def build_joined_table(raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR, tables_dir=
 # the joined table are never changed, so every choice below can be made differently and rerun.
 
 
+def vehicle_fields_that_leak():
+    """The fields in VEHICLE_FIELDS_NOT_CARRIED that are left out because they would leak. The
+    remaining ones are left out as duplicates, constants or web links."""
+    return [field for field, reason in VEHICLE_FIELDS_NOT_CARRIED.items()
+            if not reason.startswith(("duplicate", "constant", "web link"))]
+
+
 def file_sha256(path):
     """Fingerprint of a file, so everyone can check they hold the same version."""
     digest = hashlib.sha256()
@@ -1312,17 +1319,19 @@ def _build_clean_file(task, processed_dir, tables_dir, docs_dir, schema_path, up
         if column in targets:
             return "target variant"
         if column in ("is_rejected", "apk_valid_until") or column.endswith("_codes") and not column.startswith("previous") \
-                or column in ("defect_rows", "defect_items", "reject_items"):
+                or column in ("defect_rows", "defect_items", "reject_items", "reject_codes_excl_210"):
             return "outcome of this inspection, never a feature"
         if column in history:
             return "history, known before the inspection"
         return "candidate feature"
 
     def origin_of(column):
-        if column in source_table:
-            return "RDW " + ("vehicle table m9d7-ebf2" if source_table[column] == "vehicles" else "fuel table 8ys7-d773")
+        # The key comes from the inspection table. kenteken is also a field of the vehicle and
+        # fuel tables, so the key is checked before the lookup in those tables.
         if column in ("kenteken", "report_date", "report_time"):
             return "RDW inspection table sgfe-77wx"
+        if column in source_table:
+            return "RDW " + ("vehicle table m9d7-ebf2" if source_table[column] == "vehicles" else "fuel table 8ys7-d773")
         return "derived in part_b_analysis.py"
 
     dictionary = []
@@ -1393,6 +1402,10 @@ def _build_clean_file(task, processed_dir, tables_dir, docs_dir, schema_path, up
               "Rows before": r["rows_before"], "Rows after": r["rows_after"], "Why": r["note"]}
              for r in cleaning_log if r["action"] != "leave out column"]
     left_out = [{"Column": field, "Reason": reason} for field, reason in dropped.items()]
+    hidden_steps = [r["step"] for r in cleaning_log if r["action"] == "leave out column"]
+    hidden_note = ([f"Steps {min(hidden_steps)} to {max(hidden_steps)} each leave out one column. They are listed in "
+                    "the next section instead of in this table.", ""] if hidden_steps else [])
+    leaking = vehicle_fields_that_leak()
     (docs_dir / "CLEANING_LOG.md").write_text("\n".join([
         "# CLEANING_LOG", "",
         "Written by `build_clean_file()` in `part_b_analysis.py`. Do not edit by hand. The same steps are in",
@@ -1401,13 +1414,16 @@ def _build_clean_file(task, processed_dir, tables_dir, docs_dir, schema_path, up
         f"Output: `data/processed/{CLEAN_FILE_NAME}`, {kept_rows:,} rows, {len(kept_columns)} columns.", "",
         "## Steps in order", "",
         "\"Affected\" is the number of rows removed, or the number of values changed for a value rule.", "",
+        *hidden_note,
         markdown_table(shown, ["Step", "Action", "Rule", "Affected", "Rows before", "Rows after", "Why"]), "",
         "## Columns left out because they carry no information", "",
         f"A column is left out when it is empty for more than {100 * DROP_COLUMN_IF_MISSING_ABOVE:.0f}% of the kept rows",
         "or holds one value only. They remain in `data/raw/` and in the joined table.", "",
         markdown_table(left_out, ["Column", "Reason"]), "",
-        "## Columns left out because they would leak information", "",
-        "The vehicle table shows each car as it is today, not as it was on the inspection date.", "",
+        "## Vehicle fields left out of the join", "",
+        f"{len(VEHICLE_FIELDS_NOT_CARRIED)} fields of the vehicle register are not carried into the joined table. "
+        f"{len(leaking)} would leak, because the vehicle table shows each car as it is today, not as it was on the "
+        f"inspection date. {len(VEHICLE_FIELDS_NOT_CARRIED) - len(leaking)} are duplicates, constants or web links.", "",
         markdown_table([{"Column": f, "Reason": r} for f, r in VEHICLE_FIELDS_NOT_CARRIED.items()], ["Column", "Reason"]),
         "",
     ]) + "\n")
@@ -1667,8 +1683,7 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
     weekend = row(f"SELECT count(*) FROM {clean} WHERE report_weekday >= 6")[0]
     con.close()
     in_file = dictionary[dictionary.in_clean_file == "yes"]
-    leakage = [field for field, reason in VEHICLE_FIELDS_NOT_CARRIED.items()
-               if not reason.startswith(("duplicate", "constant", "web link"))]
+    leakage = vehicle_fields_that_leak()
     examples = [r for field in ("lengte", "catalogusprijs", "aantal_cilinders")
                 for r in changed.itertuples() if r.rule.startswith(field + ":")][:3]
 
@@ -1768,17 +1783,20 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
         f"- Values corrected: {len(changed)} rules set impossible values to missing while keeping the row, for example "
         + "; ".join(f"{r.rule} ({int(r.affected):,} values)" for r in examples) + ".",
         f"- Columns left out: {int((cleaning.action == 'leave out column').sum())} that are empty or constant for "
-        f"passenger cars, {len(VEHICLE_FIELDS_NOT_CARRIED)} that would leak or carry no information.",
+        f"passenger cars, and {len(VEHICLE_FIELDS_NOT_CARRIED)} vehicle-register fields: {len(leakage)} that would "
+        f"leak and {len(VEHICLE_FIELDS_NOT_CARRIED) - len(leakage)} duplicates, constants and web links.",
         "- Missing values: left missing in the clean file, with the reason looked at per column "
-        "(`outputs/tables/missing_values.csv`). Filling them in happens in `build_preprocessor()`, fitted on the "
-        "training rows only: median plus a missing flag for numbers, an own category for text.",
+        "(`outputs/tables/missing_values.csv`). Only the logistic regression fills numbers in: `build_preprocessor()` "
+        "uses the median of the training rows plus a missing flag. The tree models leave missing numbers as they are "
+        "(`build_tree_preprocessor()`). Missing text becomes its own category in both.",
         f"  - List price: {share('catalogusprijs', 'age 0 to 10 years')}% / {share('catalogusprijs', 'age 10 to 20 years')}% / "
         f"{share('catalogusprijs', 'age over 20 years')}% missing for cars up to 10, 10 to 20 and over 20 years. "
         "Depends on age, which we observe (MAR), so dropping rows would bias the data towards new cars.",
         f"  - Engine size: {share('cilinderinhoud', 'electric')}% missing for electric cars, "
         f"{share('cilinderinhoud', 'not electric')}% for the others. Missing by construction.",
-        "- Outliers: IQR fences per variable in `outputs/tables/outlier_summary.csv`. Extreme but possible values "
-        "are kept, capping is left to the model pipeline.",
+        "- Outliers: the IQR fences per variable in `outputs/tables/outlier_summary.csv` are for information only. "
+        "No value was removed or capped with them. Impossible values were set to missing with the limits in "
+        "`PLAUSIBLE_RANGE`. Extreme but possible values are kept.",
         "- Descriptive results (reject-point rate by age):",
     ]
     lines += [f"  - {name[3:]}: {pct}% of inspections, {rate}% with a reject point" for name, pct, rate in by_age]

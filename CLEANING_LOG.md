@@ -10,6 +10,8 @@ Output: `data/processed/clean_inspections.parquet`, 20,444,989 rows, 97 columns.
 
 "Affected" is the number of rows removed, or the number of values changed for a value rule.
 
+Steps 39 to 83 each leave out one column. They are listed in the next section instead of in this table.
+
 | Step | Action | Rule | Affected | Rows before | Rows after | Why |
 |---|---|---|---|---|---|---|
 | 1 | check | duplicate reports (same car, date and time) | 0 | 20,975,094 | 20,975,094 | Exact match on the key fields. Rows found would be flagged in has_duplicate_key. |
@@ -105,9 +107,9 @@ or holds one value only. They remain in `data/raw/` and in the joined table.
 | actieradius | empty for 99.34% of the rows |
 | elektriciteitsverbruik_volledig_elektrisch | empty for 99.39% of the rows |
 
-## Columns left out because they would leak information
+## Vehicle fields left out of the join
 
-The vehicle table shows each car as it is today, not as it was on the inspection date.
+25 fields of the vehicle register are not carried into the joined table. 17 would leak, because the vehicle table shows each car as it is today, not as it was on the inspection date. 8 are duplicates, constants or web links.
 
 | Column | Reason |
 |---|---|

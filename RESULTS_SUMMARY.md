@@ -86,11 +86,11 @@ read from the tables in `outputs/tables/` or counted from the clean file.
   - a rejection has at least one recorded defect: 91 removed, 20,444,989 left. A rejection without any defect row contradicts itself, so its label cannot be trusted.
 - Duplicates: checked by exact match on plate, date and time. None found.
 - Values corrected: 31 rules set impossible values to missing while keeping the row, for example lengte: 0 set to missing (757,055 values); lengte: outside 200 to 1200, set to missing (66 values); catalogusprijs: outside 1000 to 1000000, set to missing (455 values).
-- Columns left out: 45 that are empty or constant for passenger cars, 25 that would leak or carry no information.
-- Missing values: left missing in the clean file, with the reason looked at per column (`outputs/tables/missing_values.csv`). Filling them in happens in `build_preprocessor()`, fitted on the training rows only: median plus a missing flag for numbers, an own category for text.
+- Columns left out: 45 that are empty or constant for passenger cars, and 25 vehicle-register fields: 17 that would leak and 8 duplicates, constants and web links.
+- Missing values: left missing in the clean file, with the reason looked at per column (`outputs/tables/missing_values.csv`). Only the logistic regression fills numbers in: `build_preprocessor()` uses the median of the training rows plus a missing flag. The tree models leave missing numbers as they are (`build_tree_preprocessor()`). Missing text becomes its own category in both.
   - List price: 0.21% / 17.83% / 93.42% missing for cars up to 10, 10 to 20 and over 20 years. Depends on age, which we observe (MAR), so dropping rows would bias the data towards new cars.
   - Engine size: 100.0% missing for electric cars, 0.58% for the others. Missing by construction.
-- Outliers: IQR fences per variable in `outputs/tables/outlier_summary.csv`. Extreme but possible values are kept, capping is left to the model pipeline.
+- Outliers: the IQR fences per variable in `outputs/tables/outlier_summary.csv` are for information only. No value was removed or capped with them. Impossible values were set to missing with the limits in `PLAUSIBLE_RANGE`. Extreme but possible values are kept.
 - Descriptive results (reject-point rate by age):
   - under 5 years: 8.1% of inspections, 22.3% with a reject point
   - 5 to 10 years: 27.7% of inspections, 30.8% with a reject point
