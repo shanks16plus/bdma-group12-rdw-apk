@@ -1,0 +1,7 @@
+fuel_group,inspections,share_pct,median_age_years,pct_has_reject_point,pct_has_any_record
+petrol,16507894,80.74,13.1,42.64,51.82
+diesel,1765248,8.63,11.0,41.26,52.45
+hybrid,1487349,7.27,6.0,27.18,32.49
+electric,470068,2.3,4.0,30.2,36.31
+gas,201195,0.98,14.1,48.25,61.79
+other,13235,0.06,14.7,46.32,52.53

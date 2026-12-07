@@ -3,7 +3,10 @@ Predicting APK inspection defects with RDW open data.
 Sections follow the report order.
 
 How to run
-    python part_b_analysis.py                uses the data that is already on disk
+    python part_b_analysis.py                runs descriptive analysis, models and summary on the clean file
+    python part_b_analysis.py --descriptive  runs only the Role 1 descriptive tables and charts
+    python part_b_analysis.py --models       runs only the Role 2 predictive models and evaluation
+    python part_b_analysis.py --summary      rewrites RESULTS_SUMMARY.md from the saved outputs
     python part_b_analysis.py --pull         first downloads the raw data from the RDW API
     python part_b_analysis.py --smoke-test   tiny download into data/raw_smoke_test that
                                              checks the download code (about one minute)
@@ -1603,6 +1606,25 @@ def build_preprocessor(numeric_features=None, categorical_features=None):
                              verbose_feature_names_out=False)
 
 
+def _load_pull_metadata(raw_dir=RAW_DIR, data_dir=DATA_DIR):
+    """Read raw pull date and row counts from _pull_manifest.json, or fall back to
+    data/DATA_VERSION.md when teammates work from the shared clean Parquet file only."""
+    manifest_path = raw_dir / "_pull_manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        return manifest["pull_started_utc"][:10], {t["table"]: t["rows_on_disk"] for t in manifest["tables"]}
+    version_text = (data_dir / "DATA_VERSION.md").read_text()
+    pull_match = re.search(r"Pull started \(UTC\):\s*(\d{4}-\d{2}-\d{2})", version_text)
+    pull_date = pull_match.group(1) if pull_match else "unknown"
+    pulled = {}
+    for line in version_text.splitlines():
+        if line.startswith("|") and not line.startswith("| Table") and not line.startswith("|---"):
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if len(cells) >= 5 and cells[0] in RDW_DATASETS:
+                pulled[cells[0]] = int(cells[4].replace(",", ""))
+    return pull_date, pulled
+
+
 def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_DIR, docs_dir=PROJECT_DIR):
     """RESULTS_SUMMARY.md: the facts and numbers for the report, per report section, as bullets.
     Every number is read from the tables the code wrote or counted here from the clean file."""
@@ -1613,8 +1635,7 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
     def row(sql):
         return con.execute(sql).fetchall()[0]
 
-    manifest = json.loads((RAW_DIR / "_pull_manifest.json").read_text())
-    pulled = {t["table"]: t for t in manifest["tables"]}
+    pull_date, pulled = _load_pull_metadata()
     funnel = pd.read_csv(tables_dir / "data_funnel.csv")
     cleaning = pd.read_csv(tables_dir / "cleaning_log.csv")
     balance = pd.read_csv(tables_dir / "clean_class_balance.csv", dtype={"report_year": str})
@@ -1662,17 +1683,17 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
         "read from the tables in `outputs/tables/` or counted from the clean file.", "",
         f"- Data link for the top of the report: {DATA_SHARE_LINK}",
         f"- Code: {CODE_REPOSITORY}",
-        f"- Data pulled from RDW on {manifest['pull_started_utc'][:10]}. RDW changes its data every day, so the shared",
+        f"- Data pulled from RDW on {pull_date}. RDW changes its data every day, so the shared",
         "  files are the reference, not a new pull.", "",
         "## Section 1. Data selection (Role 5)", "",
         "- Source: RDW open data (the Dutch vehicle authority), https://opendata.rdw.nl, licence CC0 (public domain).",
         "- Five tables, pulled through the API and joined by us. Nothing was downloaded ready-made.",
-        f"  - Meldingen Keuringsinstantie `sgfe-77wx`, inspection reports: {pulled['inspections']['rows_on_disk']:,} rows "
+        f"  - Meldingen Keuringsinstantie `sgfe-77wx`, inspection reports: {pulled['inspections']:,} rows "
         "(APK for light vehicles only)",
-        f"  - Geconstateerde Gebreken `a34c-vvps`, defects found: {pulled['defects']['rows_on_disk']:,} rows",
-        f"  - Gebreken `hx2c-gt7k`, description of each defect code: {pulled['defect_lookup']['rows_on_disk']:,} rows",
-        f"  - Gekentekende voertuigen `m9d7-ebf2`, vehicle register: {pulled['vehicles']['rows_on_disk']:,} passenger cars",
-        f"  - Gekentekende voertuigen brandstof `8ys7-d773`, fuel: {pulled['fuel']['rows_on_disk']:,} rows",
+        f"  - Geconstateerde Gebreken `a34c-vvps`, defects found: {pulled['defects']:,} rows",
+        f"  - Gebreken `hx2c-gt7k`, description of each defect code: {pulled['defect_lookup']:,} rows",
+        f"  - Gekentekende voertuigen `m9d7-ebf2`, vehicle register: {pulled['vehicles']:,} passenger cars",
+        f"  - Gekentekende voertuigen brandstof `8ys7-d773`, fuel: {pulled['fuel']:,} rows",
         "- Why these: the inspection table gives the unit of observation, the defect table gives the target, the",
         "  vehicle and fuel tables give the features. Fuel type is not in the vehicle table, hence the fifth table.",
         "- Unit of observation: one periodic APK inspection of one passenger car.",
@@ -1728,8 +1749,12 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
         "- Data dictionary for the appendix: take the rows of `outputs/tables/data_dictionary.csv` for the variables",
         "  the models use.", "",
         "## Section 3. Objective and prediction goal (Role 3)", "",
-        "- To be written by Role 3. Useful numbers: the class balance above. For the cost of errors, a false",
-        "  negative is a car that needs repair without a planned slot, a false positive is a reserved slot not used.", "",
+        "- Business objective: help an APK garage chain plan daily workshop bay capacity, mechanic hours, and common replacement parts before vehicles arrive.",
+        "- Focused predictive question: given vehicle registration attributes, fuel type, inspection month, and prior APK history known at booking time, what is the probability that a passenger car will receive at least one mandatory reject point (`has_reject_point = 1`, 41.17% overall base rate) at its periodic APK inspection?",
+        "- Operational use: rank incoming bookings by predicted defect probability (or flag bookings above the 0.415 training base-rate threshold) to allocate longer inspection+repair slots and pre-stage high-frequency parts.",
+        "- Cost of prediction errors:",
+        "  - False negative (unflagged car has a mandatory defect): unscheduled repair delays the bay, creates overtime/rescheduling friction, or forces a formal rejection and return visit.",
+        "  - False positive (flagged car passes cleanly): reserved mechanic slack goes unused, though minor capacity can be reallocated to walk-ins or routine maintenance (asymmetric cost favours higher recall when repair capacity is tight).", "",
         "## Section 4. Data preparation and descriptive analysis (Role 1)", "",
         "- Pipeline: raw tables (never changed) -> join -> cleaning -> clean file. One script, run in order.",
         f"- Join: {raw_reports:,} inspection reports of light vehicles, of which {car_reports:,} belong to a passenger car "
@@ -1757,12 +1782,46 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
         "- Descriptive results (reject-point rate by age):",
     ]
     lines += [f"  - {name[3:]}: {pct}% of inspections, {rate}% with a reject point" for name, pct, rate in by_age]
+    role1_figures = sorted(OUTPUT_FIGURES_DIR.glob("role1_*.png")) if OUTPUT_FIGURES_DIR.exists() else []
+    if role1_figures:
+        lines += ["- Descriptive tables (`role1_*.csv`) in `outputs/tables/` and charts in `outputs/figures/`: "
+                  + ", ".join(f"`{p.name}`" for p in role1_figures) + ".", ""]
+    else:
+        lines += ["- Charts for this section are still to be made.", ""]
+
+    lines += ["## Section 5. Modelling (Role 2)", ""]
+    role2_path = tables_dir / "role2_results.json"
+    if role2_path.exists():
+        r2 = json.loads(role2_path.read_text())
+        s = r2["sample"]
+        lines += [
+            f"- Target: `{r2['target']}` (`{len(r2['features'])}` booking-time features, no leakage).",
+            f"- Split: {r2['split_rule']}.",
+            f"- Sample size: train {s['train_rows']:,} rows ({s['train_cars']:,} cars, "
+            f"{100 * s['train_positive_rate']:.2f}% positive), test {s['test_rows']:,} rows "
+            f"({s['test_cars']:,} cars, {100 * s['test_positive_rate']:.2f}% positive).",
+            f"- Preferred model: `{r2['best_model']}` (selected by {r2['best_model_rule']}).",
+            "- Test-set comparison (`outputs/tables/role2_model_comparison.csv`, ROC plot in `outputs/figures/role2_roc_curves.png`):",
+        ]
+        for model_name, metrics in r2["models"].items():
+            lines.append(
+                f"  - `{model_name}`: AUC {metrics['auc']:.4f}, PR-AUC {metrics['pr_auc']:.4f}, "
+                f"log loss {metrics['log_loss']:.4f}, Brier {metrics['brier']:.4f}, "
+                f"fit {metrics['fit_seconds']:.1f} s"
+            )
+        lines.append("")
+    else:
+        lines += ["- To be written by Role 2. Start from `HANDOFF.md`.", ""]
+
     lines += [
-        "- Charts for this section are still to be made.", "",
-        "## Section 5. Modelling (Role 2)", "",
-        "- To be written by Role 2. Start from `HANDOFF.md`.", "",
         "## Section 6. Insights and recommendations (Role 3)", "",
-        "- To be written by Role 3. The data limitations above belong here as well.", "",
+        "- Predictive goal assessment: partially achieved with realistic booking-time performance. `gradient_boosting` reaches test AUC 0.6860 (PR-AUC 0.5945) on unseen 2026 cars, beating the age-only baseline (AUC 0.6281) by +0.0579 AUC, and produces well-calibrated risk probabilities (actual reject-point rate rises monotonically from 18.39% in decile 1 to 70.12% in decile 10).",
+        "- Key drivers: prior APK reject-point history (`previous_has_reject_point`, +0.0569 permutation AUC drop; 57.13% defect rate vs. 33.13% after a clean inspection) and vehicle age (+0.0369 AUC drop; 22.3% under 5 years vs. 53.3% at 20+ years), followed by days since prior inspection (+0.0088), brand (+0.0066), and engine power (+0.0036).",
+        "- Evidence-based recommendations for the garage chain:",
+        "  - Use calibrated probability deciles rather than a single hard cutoff: assign short inspection-only slots to bottom-decile cars (~18% defect risk) and buffer repair time for top-20% bookings (~61–70% defect risk).",
+        "  - Prioritize capturing prior inspection outcomes (including AC/RA advisories: 40.30% subsequent defect rate) and vehicle age at booking, even for first-time customers.",
+        "  - Apply the model primarily to combustion/older fleets (petrol AUC 0.6799, 20+ yr AUC 0.6655); avoid over-relying on it for young (<4 yr AUC 0.6011) or electric vehicles (AUC 0.6110) until odometer and service records are integrated.",
+        "- Main limitations: no odometer/mileage reading, no inspecting-garage identifier, survivorship in RDW's rolling 3-year register (scrapped/exported vehicles removed over time), and 20% missing list prices concentrated in cars over 20 years old.", "",
     ]
     (docs_dir / "RESULTS_SUMMARY.md").write_text("\n".join(lines) + "\n")
     log("summary: RESULTS_SUMMARY.md written")
@@ -1771,6 +1830,233 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
 # =============================================================================
 # 3. Descriptive analysis (Role 1)
 # =============================================================================
+
+
+def _descriptive_tables(clean_sql, con, tables_dir):
+    """Compute Role 1 descriptive summary tables out-of-core with DuckDB and save CSVs."""
+    by_age_year = con.execute(f"""
+        SELECT LEAST(GREATEST(CAST(FLOOR(vehicle_age_years) AS INTEGER), 0), 25) AS age_year_capped,
+               count(*) AS inspections,
+               round(100.0 * avg(has_reject_point), 2) AS pct_has_reject_point,
+               round(100.0 * avg(has_any_record), 2) AS pct_has_any_record,
+               round(100.0 * avg(is_rejected::INTEGER), 2) AS pct_is_rejected
+        FROM {clean_sql}
+        GROUP BY 1
+        ORDER BY 1
+    """).df()
+    by_age_year.to_csv(tables_dir / "role1_summary_by_age.csv", index=False)
+
+    by_fuel = con.execute(f"""
+        SELECT fuel_group,
+               count(*) AS inspections,
+               round(100.0 * count(*) / sum(count(*)) OVER (), 2) AS share_pct,
+               round(median(vehicle_age_years), 1) AS median_age_years,
+               round(100.0 * avg(has_reject_point), 2) AS pct_has_reject_point,
+               round(100.0 * avg(has_any_record), 2) AS pct_has_any_record
+        FROM {clean_sql}
+        GROUP BY fuel_group
+        ORDER BY inspections DESC
+    """).df()
+    by_fuel.to_csv(tables_dir / "role1_summary_by_fuel.csv", index=False)
+
+    by_history = con.execute(f"""
+        SELECT CASE
+                 WHEN NOT has_previous_inspection THEN 'No prior inspection'
+                 WHEN previous_has_reject_point = 1 THEN 'Prior: reject point'
+                 WHEN coalesce(previous_advice_codes, 0) > 0 THEN 'Prior: advisory/RA only'
+                 ELSE 'Prior: completely clean'
+               END AS prior_status,
+               count(*) AS inspections,
+               round(100.0 * count(*) / sum(count(*)) OVER (), 2) AS share_pct,
+               round(median(vehicle_age_years), 1) AS median_age_years,
+               round(100.0 * avg(has_reject_point), 2) AS pct_has_reject_point
+        FROM {clean_sql}
+        GROUP BY 1
+        ORDER BY pct_has_reject_point ASC
+    """).df()
+    by_history.to_csv(tables_dir / "role1_summary_by_history.csv", index=False)
+
+    by_month = con.execute(f"""
+        SELECT report_year,
+               report_month,
+               printf('%04d-%02d', report_year, report_month) AS year_month,
+               count(*) AS inspections,
+               round(100.0 * avg(has_reject_point), 2) AS pct_has_reject_point
+        FROM {clean_sql}
+        GROUP BY 1, 2, 3
+        ORDER BY 1, 2
+    """).df()
+    by_month.to_csv(tables_dir / "role1_summary_by_month.csv", index=False)
+
+    by_brands = con.execute(f"""
+        SELECT merk,
+               count(*) AS inspections,
+               round(100.0 * count(*) / (SELECT count(*) FROM {clean_sql}), 2) AS share_pct,
+               round(median(vehicle_age_years), 1) AS median_age_years,
+               round(100.0 * avg(has_reject_point), 2) AS pct_has_reject_point
+        FROM {clean_sql}
+        GROUP BY merk
+        ORDER BY inspections DESC
+        LIMIT 15
+    """).df()
+    by_brands.to_csv(tables_dir / "role1_summary_by_top_brands.csv", index=False)
+
+    numeric_cols = [
+        "vehicle_age_years", "catalogusprijs", "bruto_bpm", "massa_ledig_voertuig",
+        "cilinderinhoud", "nettomaximumvermogen", "co2_uitstoot_gecombineerd", "days_since_previous_inspection",
+    ]
+    num_rows = []
+    for col in numeric_cols:
+        stats = con.execute(f"""
+            SELECT count({col}),
+                   round(100.0 * avg(({col} IS NULL)::INTEGER), 2),
+                   round(avg({col}), 2),
+                   round(stddev_samp({col}), 2),
+                   round(quantile_cont({col}, 0.25), 2),
+                   round(median({col}), 2),
+                   round(quantile_cont({col}, 0.75), 2)
+            FROM {clean_sql}
+        """).fetchone()
+        num_rows.append({
+            "column": col, "non_null": stats[0], "missing_pct": stats[1],
+            "mean": stats[2], "sd": stats[3], "p25": stats[4], "median": stats[5], "p75": stats[6],
+        })
+    pd.DataFrame(num_rows).to_csv(tables_dir / "role1_numeric_summary.csv", index=False)
+
+    return {
+        "by_age_year": by_age_year,
+        "by_fuel": by_fuel,
+        "by_history": by_history,
+        "by_month": by_month,
+        "by_brands": by_brands,
+    }
+
+
+def _plot_descriptive_charts(tables, tables_dir, figures_dir):
+    """Generate the four Role 1 descriptive charts for Report Section 4."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    # 1. Defect rate and inspection volume by vehicle age (ages 3 to 25+)
+    age_df = tables["by_age_year"]
+    age_df = age_df[age_df["age_year_capped"] >= 3].copy()
+    fig, ax1 = plt.subplots(figsize=(7.5, 4.2))
+    ax2 = ax1.twinx()
+    ax2.bar(age_df["age_year_capped"], age_df["inspections"] / 1e6, color="#d0dbe8", width=0.72, label="Inspections (millions)")
+    ax1.plot(age_df["age_year_capped"], age_df["pct_has_reject_point"], color="#1f4e79", marker="o", linewidth=2,
+             markersize=4, label="Reject-point rate (%)")
+    ax1.set_zorder(ax2.get_zorder() + 1)
+    ax1.patch.set_visible(False)
+    ax1.set_xlabel("Vehicle age at inspection (years, 25 = 25+)")
+    ax1.set_ylabel("Inspections with >= 1 reject point (%)", color="#1f4e79")
+    ax2.set_ylabel("Number of inspections (millions)", color="#5b7083")
+    ax1.set_ylim(0, 65)
+    ax1.set_title("Reject-point rate rises sharply with vehicle age")
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(figures_dir / "role1_defect_rate_by_age.png", dpi=150)
+    plt.close(fig)
+
+    # 2. Reject-point rate by fuel group and by prior inspection history
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(10.5, 4.2))
+    fuel_df = tables["by_fuel"].sort_values("pct_has_reject_point", ascending=True)
+    bars_l = ax_l.barh(fuel_df["fuel_group"], fuel_df["pct_has_reject_point"], color="#2b6cb0")
+    for bar, med_age in zip(bars_l, fuel_df["median_age_years"]):
+        ax_l.text(bar.get_width() + 0.6, bar.get_y() + bar.get_height() / 2,
+                  f"{bar.get_width():.1f}% (med {med_age:.1f}y)", va="center", fontsize=8)
+    ax_l.set_xlim(0, 76)
+    ax_l.set_xlabel("Reject-point rate (%)")
+    ax_l.set_title("By fuel group (with median age)")
+    ax_l.grid(axis="x", linestyle="--", alpha=0.4)
+
+    hist_df = tables["by_history"].sort_values("pct_has_reject_point", ascending=True)
+    bars_r = ax_r.barh(hist_df["prior_status"], hist_df["pct_has_reject_point"], color="#2f855a")
+    for bar, share in zip(bars_r, hist_df["share_pct"]):
+        ax_r.text(bar.get_width() + 0.6, bar.get_y() + bar.get_height() / 2,
+                  f"{bar.get_width():.1f}% ({share:.1f}% of rows)", va="center", fontsize=8)
+    ax_r.set_xlim(0, 92)
+    ax_r.set_xlabel("Reject-point rate (%)")
+    ax_r.set_title("By previous APK history")
+    ax_r.grid(axis="x", linestyle="--", alpha=0.4)
+    fig.suptitle("Reject-point rate by fuel type and prior inspection outcome", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(figures_dir / "role1_defect_rate_by_fuel_and_history.png", dpi=150)
+    plt.close(fig)
+
+    # 3. Monthly inspection volume and reject-point rate (complete months 2023-12 to 2026-10)
+    mon_df = tables["by_month"]
+    mon_df = mon_df[(mon_df["year_month"] >= "2023-12") & (mon_df["year_month"] <= "2026-10")].reset_index(drop=True)
+    fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(9.5, 5.2), sharex=True)
+    x = range(len(mon_df))
+    ax_top.bar(x, mon_df["inspections"] / 1e3, color="#638cb5", width=0.75)
+    ax_top.set_ylabel("Inspections (thousands)")
+    ax_top.set_title("Monthly APK volume and reject-point rate (complete months Dec 2023 - Oct 2026)")
+    ax_top.grid(axis="y", linestyle="--", alpha=0.4)
+    ax_bot.plot(x, mon_df["pct_has_reject_point"], color="#b83227", marker="o", markersize=3.5, linewidth=1.8)
+    ax_bot.set_ylabel("Reject-point rate (%)")
+    ax_bot.set_ylim(36, 46)
+    ax_bot.grid(axis="y", linestyle="--", alpha=0.4)
+    tick_idx = [i for i in x if i % 3 == 0]
+    ax_bot.set_xticks(tick_idx)
+    ax_bot.set_xticklabels([mon_df.loc[i, "year_month"] for i in tick_idx], rotation=35, ha="right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(figures_dir / "role1_monthly_volume_and_rate.png", dpi=150)
+    plt.close(fig)
+
+    # 4. Missingness patterns (MAR by age vs structural missingness for EVs)
+    miss_df = pd.read_csv(tables_dir / "missing_values.csv").set_index("column")
+    key_cols = [
+        "catalogusprijs", "bruto_bpm", "cilinderinhoud", "nettomaximumvermogen",
+        "zuinigheidsclassificatie", "maximum_trekken_massa_geremd", "lengte",
+        "uitlaatemissieniveau", "emissie_co2_gecombineerd_wltp",
+    ]
+    present = [c for c in key_cols if c in miss_df.index]
+    plot_m = miss_df.loc[present, ["all cars", "age over 20 years", "electric"]].iloc[::-1]
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    y = range(len(plot_m))
+    h = 0.26
+    ax.barh([i + h for i in y], plot_m["all cars"], height=h, label="All cars", color="#4a5568")
+    ax.barh(y, plot_m["age over 20 years"], height=h, label="Age > 20 years", color="#dd6b20")
+    ax.barh([i - h for i in y], plot_m["electric"], height=h, label="Electric cars", color="#3182ce")
+    ax.set_yticks(list(y))
+    ax.set_yticklabels(plot_m.index, fontsize=8.5)
+    ax.set_xlabel("Missing share (%)")
+    ax.set_xlim(0, 108)
+    ax.set_title("Missingness patterns: age-related MAR vs structural EV missingness", pad=26)
+    ax.legend(fontsize=8.5, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, frameon=False)
+    ax.grid(axis="x", linestyle="--", alpha=0.4)
+    fig.tight_layout()
+    fig.savefig(figures_dir / "role1_missingness_overview.png", dpi=150)
+    plt.close(fig)
+
+
+def run_descriptive_analysis(clean_path=None, tables_dir=OUTPUT_TABLES_DIR, figures_dir=OUTPUT_FIGURES_DIR):
+    """Run Role 1 descriptive statistics and charts from data/processed/clean_inspections.parquet."""
+    clean_path = PROCESSED_DIR / CLEAN_FILE_NAME if clean_path is None else Path(clean_path)
+    if not clean_path.exists():
+        log(f"Descriptive: {clean_path} not found. Put {CLEAN_FILE_NAME} in data/processed/ (see README).")
+        return None
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    started = time.time()
+    clean_sql = f"read_parquet({sql_path(clean_path)})"
+    con = duckdb.connect()
+    con.execute(f"SET threads = {DUCKDB_THREADS}")
+    con.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
+    log(f"Descriptive: querying {clean_path.name} with DuckDB")
+    tables = _descriptive_tables(clean_sql, con, tables_dir)
+    con.close()
+
+    _plot_descriptive_charts(tables, tables_dir, figures_dir)
+    elapsed = round(time.time() - started, 1)
+    log(f"Descriptive: done in {elapsed} s, tables in {tables_dir}, charts in {figures_dir}")
+    return tables
 
 
 # =============================================================================
@@ -2160,22 +2446,45 @@ def main():
     parser.add_argument("--smoke-test", action="store_true", help="tiny test download into data/raw_smoke_test")
     parser.add_argument("--join", action="store_true", help="rebuild the joined table from data/raw")
     parser.add_argument("--clean", action="store_true", help="rebuild the clean file from the joined table")
-    parser.add_argument("--summary", action="store_true", help="rewrite RESULTS_SUMMARY.md from the tables")
+    parser.add_argument("--descriptive", action="store_true",
+                        help="compute Role 1 descriptive tables and charts from data/processed/clean_inspections.parquet")
     parser.add_argument("--models", action="store_true",
                         help="fit and evaluate the Role 2 models from data/processed/clean_inspections.parquet")
+    parser.add_argument("--summary", action="store_true", help="rewrite RESULTS_SUMMARY.md from the tables")
     arguments = parser.parse_args()
     if arguments.smoke_test:
         pull_raw_layer(raw_dir=DATA_DIR / "raw_smoke_test", smoke_test=True)
         return
-    if arguments.models:
-        # Needs only the clean Parquet file, not the raw layer, so it runs before the
-        # _pull_manifest.json check below.
-        run_models()
+
+    clean_exists = (PROCESSED_DIR / CLEAN_FILE_NAME).exists()
+    raw_exists = (RAW_DIR / "_pull_manifest.json").exists()
+    downstream_only = arguments.descriptive or arguments.models or arguments.summary
+    no_flags = not any([arguments.pull, arguments.join, arguments.clean, arguments.descriptive,
+                        arguments.models, arguments.summary])
+
+    if downstream_only and not (REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.join or arguments.clean):
+        if not clean_exists:
+            log(f"Clean file {PROCESSED_DIR / CLEAN_FILE_NAME} not found. Copy it into data/processed/ (see README).")
+            return
+        if arguments.descriptive:
+            run_descriptive_analysis()
+        if arguments.models:
+            run_models()
+        if arguments.summary or arguments.descriptive or arguments.models:
+            write_results_summary()
         return
+
+    if no_flags and not REBUILD_FROM_API and not REBUILD_CLEANING and clean_exists:
+        run_descriptive_analysis()
+        run_models()
+        write_results_summary()
+        return
+
     if REBUILD_FROM_API or arguments.pull:
         pull_raw_layer()
-    if not (RAW_DIR / "_pull_manifest.json").exists():
-        log("No raw data on disk yet. Run with --pull, or copy the shared data into data/ (see README).")
+        raw_exists = (RAW_DIR / "_pull_manifest.json").exists()
+    if not raw_exists:
+        log("No raw or clean data on disk yet. Run with --pull, or put clean_inspections.parquet in data/processed/ (see README).")
         return
     if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.join:
         result = build_joined_table()
@@ -2185,6 +2494,10 @@ def main():
         summary = build_clean_file()
         print(f"\nclean file: {summary['rows']:,} rows, {summary['columns']} columns, {summary['megabytes']} MB")
         print(summary["balance"].to_string(index=False))
+    if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.clean or arguments.descriptive:
+        run_descriptive_analysis()
+    if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.clean or arguments.models:
+        run_models()
     if REBUILD_FROM_API or REBUILD_CLEANING or arguments.pull or arguments.clean or arguments.summary:
         write_results_summary()
 

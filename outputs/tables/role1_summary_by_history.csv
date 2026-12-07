@@ -1,0 +1,5 @@
+prior_status,inspections,share_pct,median_age_years,pct_has_reject_point
+Prior: completely clean,5811531,28.43,12.0,33.13
+No prior inspection,8580792,41.97,10.0,37.41
+Prior: advisory/RA only,1049257,5.13,14.9,40.3
+Prior: reject point,5003409,24.47,14.9,57.13

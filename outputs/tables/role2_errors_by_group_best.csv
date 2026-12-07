@@ -1,0 +1,14 @@
+by,level,rows,actual_rate,predicted_rate,auc
+age_group,<4,21961,0.2212,0.2219,0.6011
+age_group,4-8,58297,0.2683,0.2561,0.6128
+age_group,8-12,100568,0.3462,0.3512,0.637
+age_group,12-16,93650,0.4592,0.4688,0.6475
+age_group,16-20,67013,0.5349,0.5417,0.6434
+age_group,20+,48579,0.5395,0.5463,0.6655
+fuel_group,diesel,28553,0.4173,0.4242,0.6732
+fuel_group,electric,10675,0.2988,0.3028,0.611
+fuel_group,gas,3613,0.4791,0.4863,0.6672
+fuel_group,hybrid,34497,0.2606,0.2602,0.6525
+fuel_group,petrol,312494,0.4302,0.4341,0.6799
+has_previous_inspection,False,33700,0.2268,0.2385,0.6136
+has_previous_inspection,True,356368,0.4286,0.4316,0.6778

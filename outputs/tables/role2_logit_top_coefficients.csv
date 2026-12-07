@@ -1,0 +1,26 @@
+feature,coefficient
+uitlaatemissieniveau_EURO 6 AM,-0.5638
+uitlaatemissieniveau_EURO 6 AP,-0.4681
+uitlaatemissieniveau_EURO 6 DG,-0.4349
+uitlaatemissieniveau_EURO 4,0.3875
+uitlaatemissieniveau_EURO 3,0.3033
+merk_BMW,-0.2933
+uitlaatemissieniveau_EURO 5 A,0.2797
+uitlaatemissieniveau_missing,0.2623
+uitlaatemissieniveau_EURO 6 AG,-0.2524
+previous_has_reject_point,0.2483
+uitlaatemissieniveau_EURO 5 F,0.2392
+uitlaatemissieniveau_EURO 2,0.2086
+fuel_group_hybrid,-0.1983
+merk_CHEVROLET,0.1864
+merk_DACIA,0.1859
+previous_reject_codes,0.1782
+fuel_group_electric,0.1621
+merk_MITSUBISHI,0.1603
+fuel_group_petrol,-0.1579
+merk_DAIHATSU,-0.1556
+merk_AUDI,-0.1539
+merk_MERCEDES-BENZ,-0.1474
+vehicle_age_years,0.1329
+merk_SKODA,-0.1248
+merk_RENAULT,0.1198

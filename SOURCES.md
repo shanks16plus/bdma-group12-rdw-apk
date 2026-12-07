@@ -47,6 +47,10 @@ pandas and scikit-learn are used for the tables and the preprocessing step.
 - Claude Code (Anthropic) checked that plan against the live API, wrote the download, join and cleaning code
   in `part_b_analysis.py`, and wrote the generated documents (`HANDOFF.md`, `CLEANING_LOG.md`,
   `RESULTS_SUMMARY.md`, the data dictionary).
+- Antigravity / Gemini (Google) completed Section 3 descriptive analysis tables and charts (`run_descriptive_analysis()`),
+  standalone `--summary` support, the modular `part_b_analysis.ipynb` companion notebook, and the Part B report and deck.
+- Antigravity / Gemini (Google) completed Section 3 descriptive analysis tables and charts (`run_descriptive_analysis()`),
+  standalone `--summary` support, the modular `part_b_analysis.ipynb` companion notebook, and the Part B report and deck.
 - What was checked and corrected in the first plan is listed in `DATA_PLAN.md`, Section 0.
 - The group is responsible for the content and must be able to explain every step. The rules that
   decide what is removed or changed are in the configuration block at the top of the code.

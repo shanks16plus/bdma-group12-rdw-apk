@@ -1,0 +1,142 @@
+{
+ "target": "has_reject_point",
+ "features": [
+  "vehicle_age_years",
+  "catalogusprijs",
+  "massa_ledig_voertuig",
+  "cilinderinhoud",
+  "nettomaximumvermogen",
+  "aantal_zitplaatsen",
+  "wielbasis",
+  "co2_uitstoot_gecombineerd",
+  "is_imported",
+  "report_month",
+  "days_since_previous_inspection",
+  "previous_has_reject_point",
+  "previous_reject_codes",
+  "previous_advice_codes",
+  "merk",
+  "inrichting",
+  "fuel_group",
+  "zuinigheidsclassificatie",
+  "uitlaatemissieniveau"
+ ],
+ "never_used_as_features": [
+  "kenteken",
+  "is_rejected",
+  "apk_valid_until",
+  "defect_rows",
+  "defect_items",
+  "reject_codes",
+  "reject_items",
+  "reject_codes_excl_210",
+  "repair_advice_codes",
+  "advisory_codes",
+  "remark_codes",
+  "has_any_record",
+  "has_defect_or_advice",
+  "has_reject_or_repair_advice",
+  "has_reject_point",
+  "has_reject_point_excl_210"
+ ],
+ "split_rule": "train = 2025 inspections of cars in md5 plate-hash buckets 0-11; test = 2026 inspections of cars in buckets 50-55 (bucket = first 8 hex digits of md5(kenteken) mod 100), so no car is in both",
+ "sample": {
+  "train_rows": 828527,
+  "train_cars": 804098,
+  "test_rows": 390068,
+  "test_cars": 384520,
+  "train_positive_rate": 0.41543486211070974,
+  "test_positive_rate": 0.4111385707107479
+ },
+ "best_model": "gradient_boosting",
+ "best_model_rule": "highest AUC on the test cars",
+ "models": {
+  "baseline_age_only": {
+   "auc": 0.6280906039514221,
+   "pr_auc": 0.5035416643954009,
+   "log_loss": 0.6584012033266113,
+   "brier": 0.23284657571873552,
+   "at_0.5": {
+    "threshold": 0.5,
+    "accuracy": 0.6047381482203104,
+    "precision": 0.5407514641047575,
+    "recall": 0.25621056044696083,
+    "flagged_share": 0.19479936831526812
+   },
+   "at_train_rate": {
+    "threshold": 0.415,
+    "accuracy": 0.5995288001066481,
+    "precision": 0.5109282011146188,
+    "recall": 0.6065273239717657,
+    "flagged_share": 0.48806618333213697
+   },
+   "fit_seconds": 0.1
+  },
+  "logistic_regression": {
+   "auc": 0.6779892975703095,
+   "pr_auc": 0.5821343957224072,
+   "log_loss": 0.6296240834118852,
+   "brier": 0.21957804653922863,
+   "at_0.5": {
+    "threshold": 0.5,
+    "accuracy": 0.6510044402514433,
+    "precision": 0.6020820699413786,
+    "recall": 0.4457386576210311,
+    "flagged_share": 0.30437769824748506
+   },
+   "at_train_rate": {
+    "threshold": 0.415,
+    "accuracy": 0.6286314181117139,
+    "precision": 0.5412034061269914,
+    "recall": 0.635279225800015,
+    "flagged_share": 0.4826055969728355
+   },
+   "fit_seconds": 4.4
+  },
+  "decision_tree": {
+   "auc": 0.6767608646171465,
+   "pr_auc": 0.5761366672624317,
+   "log_loss": 0.6295694470836675,
+   "brier": 0.21950264373656128,
+   "at_0.5": {
+    "threshold": 0.5,
+    "accuracy": 0.6531732928617574,
+    "precision": 0.6057481536438134,
+    "recall": 0.4480146160177587,
+    "flagged_share": 0.3040803142016264
+   },
+   "at_train_rate": {
+    "threshold": 0.415,
+    "accuracy": 0.6238963462780849,
+    "precision": 0.5349764537264537,
+    "recall": 0.6516910682662809,
+    "flagged_share": 0.5008357517150855
+   },
+   "fit_seconds": 5.0
+  },
+  "gradient_boosting": {
+   "auc": 0.6860267392575679,
+   "pr_auc": 0.5945175635620344,
+   "log_loss": 0.6242800230241307,
+   "brier": 0.21717316232385578,
+   "at_0.5": {
+    "threshold": 0.5,
+    "accuracy": 0.6570649220135977,
+    "precision": 0.6225448649445406,
+    "recall": 0.4213703140199037,
+    "flagged_share": 0.27827968456781893
+   },
+   "at_train_rate": {
+    "threshold": 0.415,
+    "accuracy": 0.6360301280802322,
+    "precision": 0.5504926040780482,
+    "recall": 0.6254021899084629,
+    "flagged_share": 0.4670852261656942
+   },
+   "fit_seconds": 5.5
+  }
+ },
+ "random_seed": 42,
+ "scikit_learn_version": "1.9.1",
+ "run_seconds": 31
+}

@@ -1,0 +1,46 @@
+|--- previous_reject_codes <= 0.50
+|   |--- vehicle_age_years <= 12.27
+|   |   |--- catalogusprijs <= 32188.50
+|   |   |   |--- vehicle_age_years <= 5.84
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |   |--- vehicle_age_years >  5.84
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |--- catalogusprijs >  32188.50
+|   |   |   |--- uitlaatemissieniveau_EURO 6 AP <= 0.50
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |   |--- uitlaatemissieniveau_EURO 6 AP >  0.50
+|   |   |   |   |--- truncated branch of depth 3
+|   |--- vehicle_age_years >  12.27
+|   |   |--- nettomaximumvermogen <= 131.50
+|   |   |   |--- vehicle_age_years <= 14.98
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |   |--- vehicle_age_years >  14.98
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |--- nettomaximumvermogen >  131.50
+|   |   |   |--- aantal_zitplaatsen <= 4.50
+|   |   |   |   |--- truncated branch of depth 2
+|   |   |   |--- aantal_zitplaatsen >  4.50
+|   |   |   |   |--- truncated branch of depth 3
+|--- previous_reject_codes >  0.50
+|   |--- vehicle_age_years <= 12.97
+|   |   |--- vehicle_age_years <= 9.95
+|   |   |   |--- days_since_previous_inspection <= 302.50
+|   |   |   |   |--- class: 0
+|   |   |   |--- days_since_previous_inspection >  302.50
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |--- vehicle_age_years >  9.95
+|   |   |   |--- previous_reject_codes <= 1.50
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |   |--- previous_reject_codes >  1.50
+|   |   |   |   |--- truncated branch of depth 3
+|   |--- vehicle_age_years >  12.97
+|   |   |--- previous_reject_codes <= 1.50
+|   |   |   |--- days_since_previous_inspection <= 303.50
+|   |   |   |   |--- class: 0
+|   |   |   |--- days_since_previous_inspection >  303.50
+|   |   |   |   |--- truncated branch of depth 3
+|   |   |--- previous_reject_codes >  1.50
+|   |   |   |--- days_since_previous_inspection <= 304.50
+|   |   |   |   |--- class: 0
+|   |   |   |--- days_since_previous_inspection >  304.50
+|   |   |   |   |--- truncated branch of depth 3

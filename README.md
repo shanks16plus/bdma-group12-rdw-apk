@@ -21,11 +21,12 @@ The data is too large for GitHub, so the `data/` folder is ignored. `data/DATA_V
 ## Structure
 
 - `part_b_analysis.py` is the full analysis, in the same order as the report sections
+- `part_b_analysis.ipynb` is the modular notebook companion importing `part_b_analysis.py` section by section
 - `requirements.txt` lists the Python packages with exact versions
 - `DATA_PLAN.md` is the data plan from Phase 0, with its verification
 - `HANDOFF.md` describes the clean file for the modelling stage
 - `CLEANING_LOG.md` lists every cleaning step
-- `outputs/tables/` holds the tables behind the numbers in the report
+- `outputs/tables/` and `outputs/figures/` hold the tables and charts behind the numbers in the report
 
 ## Setup
 
