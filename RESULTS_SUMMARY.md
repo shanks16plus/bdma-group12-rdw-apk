@@ -106,10 +106,10 @@ read from the tables in `outputs/tables/` or counted from the clean file.
 - Sample size: train 828,527 rows (804,098 cars, 41.54% positive), test 390,068 rows (384,520 cars, 41.11% positive).
 - Preferred model: `gradient_boosting` (selected by highest AUC on the test cars).
 - Test-set comparison (`outputs/tables/role2_model_comparison.csv`, ROC plot in `outputs/figures/role2_roc_curves.png`):
-  - `baseline_age_only`: AUC 0.6281, PR-AUC 0.5035, log loss 0.6584, Brier 0.2328, fit 0.2 s (@0.36: flagged 69.7%, recall 79.6%, prec 46.9%)
-  - `logistic_regression`: AUC 0.6780, PR-AUC 0.5821, log loss 0.6296, Brier 0.2196, fit 4.4 s (@0.36: flagged 61.3%, recall 75.4%, prec 50.5%)
-  - `decision_tree`: AUC 0.6768, PR-AUC 0.5761, log loss 0.6296, Brier 0.2195, fit 5.1 s (@0.36: flagged 58.0%, recall 72.5%, prec 51.4%)
-  - `gradient_boosting`: AUC 0.6860, PR-AUC 0.5945, log loss 0.6243, Brier 0.2172, fit 6.2 s (@0.36: flagged 60.3%, recall 75.1%, prec 51.2%)
+  - `baseline_age_only`: AUC 0.6281, PR-AUC 0.5035, log loss 0.6584, Brier 0.2328, fit 0.1 s (@0.36: flagged 69.7%, recall 79.6%, prec 46.9%)
+  - `logistic_regression`: AUC 0.6780, PR-AUC 0.5821, log loss 0.6296, Brier 0.2196, fit 4.3 s (@0.36: flagged 61.3%, recall 75.4%, prec 50.5%)
+  - `decision_tree`: AUC 0.6768, PR-AUC 0.5761, log loss 0.6296, Brier 0.2195, fit 5.0 s (@0.36: flagged 58.0%, recall 72.5%, prec 51.4%)
+  - `gradient_boosting`: AUC 0.6860, PR-AUC 0.5945, log loss 0.6243, Brier 0.2172, fit 5.7 s (@0.36: flagged 60.3%, recall 75.1%, prec 51.2%)
 
 ## Section 6. Insights and recommendations (Role 3)
 
