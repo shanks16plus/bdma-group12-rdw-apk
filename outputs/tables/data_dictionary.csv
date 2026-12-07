@@ -1,5 +1,5 @@
 column,type,meaning,unit,role,source,pct_missing,in_clean_file
-kenteken,string,"Licence plate of the car. Identifies the car, not a feature",,key,RDW fuel table 8ys7-d773,0.0,yes
+kenteken,string,"Licence plate of the car. Identifies the car, not a feature",,key,RDW inspection table sgfe-77wx,0.0,yes
 report_date,date32[day],Date the inspection was reported to RDW,date,key,RDW inspection table sgfe-77wx,0.0,yes
 report_time,string,"Time of the report, four digits HHMM",HHMM,key,RDW inspection table sgfe-77wx,0.0,yes
 report_year,int16,Year of the report,year,candidate feature,derived in part_b_analysis.py,0.0,yes
@@ -17,7 +17,7 @@ defect_rows,int32,"Number of different codes recorded at this report, all famili
 defect_items,int32,"Number of recorded items, all families (one code can be found on several parts)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
 reject_codes,int32,Number of different reject-point codes at this report,count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
 reject_items,int32,Number of reject-point items at this report,count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
-reject_codes_excl_210,int32,"Number of different reject-point codes, not counting code 210",count,candidate feature,derived in part_b_analysis.py,0.0,yes
+reject_codes_excl_210,int32,"Number of different reject-point codes, not counting code 210",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
 repair_advice_codes,int32,"Number of repair-advice codes (RA, warning lights and leaks)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
 advisory_codes,int32,"Number of advisory codes (AC, wear close to the limit)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
 remark_codes,int32,"Number of remark codes (OP, not a defect)",count,"outcome of this inspection, never a feature",derived in part_b_analysis.py,0.0,yes
