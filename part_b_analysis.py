@@ -1751,7 +1751,7 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
         "## Section 3. Objective and prediction goal (Role 3)", "",
         "- Business objective: help an APK garage chain plan daily workshop bay capacity, mechanic hours, and common replacement parts before vehicles arrive.",
         "- Focused predictive question: given vehicle registration attributes, fuel type, inspection month, and prior APK history known at booking time, what is the probability that a passenger car will receive at least one mandatory reject point (`has_reject_point = 1`, 41.17% overall base rate) at its periodic APK inspection?",
-        "- Operational use: rank incoming bookings by predicted defect probability (or flag bookings above the 0.415 training base-rate threshold) to allocate longer inspection+repair slots and pre-stage high-frequency parts.",
+        "- Operational use: rank incoming bookings by predicted defect probability, reserve longer repair bays for the top 20% highest-risk bookings (~61–70% defect rate, catching ~32% of defects), or use a cost-sensitive flagging cutoff of 0.36 (since misses cost more than false alarms) to pre-stage parts and capacity across ~60% of bookings (~75% recall).",
         "- Cost of prediction errors:",
         "  - False negative (unflagged car has a mandatory defect): unscheduled repair delays the bay, creates overtime/rescheduling friction, or forces a formal rejection and return visit.",
         "  - False positive (flagged car passes cleanly): reserved mechanic slack goes unused, though minor capacity can be reallocated to walk-ins or routine maintenance (asymmetric cost favours higher recall when repair capacity is tight).", "",
@@ -1804,11 +1804,16 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
             "- Test-set comparison (`outputs/tables/role2_model_comparison.csv`, ROC plot in `outputs/figures/role2_roc_curves.png`):",
         ]
         for model_name, metrics in r2["models"].items():
-            lines.append(
+            line = (
                 f"  - `{model_name}`: AUC {metrics['auc']:.4f}, PR-AUC {metrics['pr_auc']:.4f}, "
                 f"log loss {metrics['log_loss']:.4f}, Brier {metrics['brier']:.4f}, "
                 f"fit {metrics['fit_seconds']:.1f} s"
             )
+            if "at_recommended" in metrics:
+                t36 = metrics["at_recommended"]
+                line += (f" (@0.36: flagged {100*t36['flagged_share']:.1f}%, "
+                         f"recall {100*t36['recall']:.1f}%, prec {100*t36['precision']:.1f}%)")
+            lines.append(line)
         lines.append("")
     else:
         lines += ["- To be written by Role 2. Start from `HANDOFF.md`.", ""]
@@ -1818,7 +1823,7 @@ def write_results_summary(processed_dir=PROCESSED_DIR, tables_dir=OUTPUT_TABLES_
         "- Predictive goal assessment: partially achieved with realistic booking-time performance. `gradient_boosting` reaches test AUC 0.6860 (PR-AUC 0.5945) on unseen 2026 cars, beating the age-only baseline (AUC 0.6281) by +0.0579 AUC, and produces well-calibrated risk probabilities (actual reject-point rate rises monotonically from 18.39% in decile 1 to 70.12% in decile 10).",
         "- Key drivers: prior APK reject-point history (`previous_has_reject_point`, +0.0569 permutation AUC drop; 57.13% defect rate vs. 33.13% after a clean inspection) and vehicle age (+0.0369 AUC drop; 22.3% under 5 years vs. 53.3% at 20+ years), followed by days since prior inspection (+0.0088), brand (+0.0066), and engine power (+0.0036).",
         "- Evidence-based recommendations for the garage chain:",
-        "  - Use calibrated probability deciles rather than a single hard cutoff: assign short inspection-only slots to bottom-decile cars (~18% defect risk) and buffer repair time for top-20% bookings (~61–70% defect risk).",
+        "  - Use calibrated probability deciles or the 0.36 cost-sensitive cutoff depending on the operational lever: assign short inspection-only slots to bottom-decile cars (~18% defect risk) and priority repair bays to the top 20% (~61–70% defect risk, ~32% of all defects), while flagging bookings at the 0.36 cutoff (~60% of bookings, ~75% recall) when pre-staging common parts.",
         "  - Prioritize capturing prior inspection outcomes (including AC/RA advisories: 40.30% subsequent defect rate) and vehicle age at booking, even for first-time customers.",
         "  - Apply the model primarily to combustion/older fleets (petrol AUC 0.6799, 20+ yr AUC 0.6655); avoid over-relying on it for young (<4 yr AUC 0.6011) or electric vehicles (AUC 0.6110) until odometer and service records are integrated.",
         "- Main limitations: no odometer/mileage reading, no inspecting-garage identifier, survivorship in RDW's rolling 3-year register (scrapped/exported vehicles removed over time), and 20% missing list prices concentrated in cars over 20 years old.", "",
@@ -2241,9 +2246,12 @@ def fit_models(train):
 #   PR-AUC   = the same idea, but only looking at how well it finds the cars WITH a reject point.
 #   Log loss and Brier = how good the predicted probabilities are as probabilities.
 #   Accuracy / precision / recall at a threshold = what a garage would see if it acted on it.
-# Two thresholds: 0.5 (the default) and the reject-point rate in TRAIN (~0.415), which flags
-# every car that is riskier than an average car. Accuracy alone flatters every model:
+# Three thresholds: 0.5 (the default), the reject-point rate in TRAIN (~0.415), which flags
+# every car that is riskier than an average car, and 0.36, the threshold the report recommends
+# (section 5.3): we assume a missed reject point costs the garage chain more than a false alarm,
+# so we flag more cars (~60%) to catch more of the real ones. Accuracy alone flatters every model:
 # always saying "no reject point" already scores ~0.59.
+RECOMMENDED_THRESHOLD = 0.36
 
 
 def threshold_scores(actual, probability, threshold):
@@ -2272,6 +2280,7 @@ def score_models(fitted, test, train_positive_rate):
             "brier": brier_score_loss(actual, probability),
             "at_0.5": threshold_scores(actual, probability, 0.5),
             "at_train_rate": threshold_scores(actual, probability, train_positive_rate),
+            "at_recommended": threshold_scores(actual, probability, RECOMMENDED_THRESHOLD),
         }
         log(f"Models: {name} test AUC {scores[name]['auc']:.3f}")
     return scores, probabilities
@@ -2290,6 +2299,9 @@ def model_comparison_table(scores, fit_seconds):
                      "precision_at_train_rate": score["at_train_rate"]["precision"],
                      "recall_at_train_rate": score["at_train_rate"]["recall"],
                      "flagged_share_at_train_rate": score["at_train_rate"]["flagged_share"],
+                     "precision_at_0.36": score["at_recommended"]["precision"],
+                     "recall_at_0.36": score["at_recommended"]["recall"],
+                     "flagged_share_at_0.36": score["at_recommended"]["flagged_share"],
                      "fit_seconds": fit_seconds[name]})
     return pd.DataFrame(rows).round(4)
 

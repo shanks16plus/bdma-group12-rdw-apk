@@ -69,7 +69,7 @@ read from the tables in `outputs/tables/` or counted from the clean file.
 
 - Business objective: help an APK garage chain plan daily workshop bay capacity, mechanic hours, and common replacement parts before vehicles arrive.
 - Focused predictive question: given vehicle registration attributes, fuel type, inspection month, and prior APK history known at booking time, what is the probability that a passenger car will receive at least one mandatory reject point (`has_reject_point = 1`, 41.17% overall base rate) at its periodic APK inspection?
-- Operational use: rank incoming bookings by predicted defect probability (or flag bookings above the 0.415 training base-rate threshold) to allocate longer inspection+repair slots and pre-stage high-frequency parts.
+- Operational use: rank incoming bookings by predicted defect probability, reserve longer repair bays for the top 20% highest-risk bookings (~61–70% defect rate, catching ~32% of defects), or use a cost-sensitive flagging cutoff of 0.36 (since misses cost more than false alarms) to pre-stage parts and capacity across ~60% of bookings (~75% recall).
 - Cost of prediction errors:
   - False negative (unflagged car has a mandatory defect): unscheduled repair delays the bay, creates overtime/rescheduling friction, or forces a formal rejection and return visit.
   - False positive (flagged car passes cleanly): reserved mechanic slack goes unused, though minor capacity can be reallocated to walk-ins or routine maintenance (asymmetric cost favours higher recall when repair capacity is tight).
@@ -106,17 +106,17 @@ read from the tables in `outputs/tables/` or counted from the clean file.
 - Sample size: train 828,527 rows (804,098 cars, 41.54% positive), test 390,068 rows (384,520 cars, 41.11% positive).
 - Preferred model: `gradient_boosting` (selected by highest AUC on the test cars).
 - Test-set comparison (`outputs/tables/role2_model_comparison.csv`, ROC plot in `outputs/figures/role2_roc_curves.png`):
-  - `baseline_age_only`: AUC 0.6281, PR-AUC 0.5035, log loss 0.6584, Brier 0.2328, fit 0.1 s
-  - `logistic_regression`: AUC 0.6780, PR-AUC 0.5821, log loss 0.6296, Brier 0.2196, fit 4.4 s
-  - `decision_tree`: AUC 0.6768, PR-AUC 0.5761, log loss 0.6296, Brier 0.2195, fit 5.0 s
-  - `gradient_boosting`: AUC 0.6860, PR-AUC 0.5945, log loss 0.6243, Brier 0.2172, fit 5.5 s
+  - `baseline_age_only`: AUC 0.6281, PR-AUC 0.5035, log loss 0.6584, Brier 0.2328, fit 0.2 s (@0.36: flagged 69.7%, recall 79.6%, prec 46.9%)
+  - `logistic_regression`: AUC 0.6780, PR-AUC 0.5821, log loss 0.6296, Brier 0.2196, fit 4.4 s (@0.36: flagged 61.3%, recall 75.4%, prec 50.5%)
+  - `decision_tree`: AUC 0.6768, PR-AUC 0.5761, log loss 0.6296, Brier 0.2195, fit 5.1 s (@0.36: flagged 58.0%, recall 72.5%, prec 51.4%)
+  - `gradient_boosting`: AUC 0.6860, PR-AUC 0.5945, log loss 0.6243, Brier 0.2172, fit 6.2 s (@0.36: flagged 60.3%, recall 75.1%, prec 51.2%)
 
 ## Section 6. Insights and recommendations (Role 3)
 
 - Predictive goal assessment: partially achieved with realistic booking-time performance. `gradient_boosting` reaches test AUC 0.6860 (PR-AUC 0.5945) on unseen 2026 cars, beating the age-only baseline (AUC 0.6281) by +0.0579 AUC, and produces well-calibrated risk probabilities (actual reject-point rate rises monotonically from 18.39% in decile 1 to 70.12% in decile 10).
 - Key drivers: prior APK reject-point history (`previous_has_reject_point`, +0.0569 permutation AUC drop; 57.13% defect rate vs. 33.13% after a clean inspection) and vehicle age (+0.0369 AUC drop; 22.3% under 5 years vs. 53.3% at 20+ years), followed by days since prior inspection (+0.0088), brand (+0.0066), and engine power (+0.0036).
 - Evidence-based recommendations for the garage chain:
-  - Use calibrated probability deciles rather than a single hard cutoff: assign short inspection-only slots to bottom-decile cars (~18% defect risk) and buffer repair time for top-20% bookings (~61–70% defect risk).
+  - Use calibrated probability deciles or the 0.36 cost-sensitive cutoff depending on the operational lever: assign short inspection-only slots to bottom-decile cars (~18% defect risk) and priority repair bays to the top 20% (~61–70% defect risk, ~32% of all defects), while flagging bookings at the 0.36 cutoff (~60% of bookings, ~75% recall) when pre-staging common parts.
   - Prioritize capturing prior inspection outcomes (including AC/RA advisories: 40.30% subsequent defect rate) and vehicle age at booking, even for first-time customers.
   - Apply the model primarily to combustion/older fleets (petrol AUC 0.6799, 20+ yr AUC 0.6655); avoid over-relying on it for young (<4 yr AUC 0.6011) or electric vehicles (AUC 0.6110) until odometer and service records are integrated.
 - Main limitations: no odometer/mileage reading, no inspecting-garage identifier, survivorship in RDW's rolling 3-year register (scrapped/exported vehicles removed over time), and 20% missing list prices concentrated in cars over 20 years old.

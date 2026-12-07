@@ -70,7 +70,14 @@
     "recall": 0.6065273239717657,
     "flagged_share": 0.48806618333213697
    },
-   "fit_seconds": 0.1
+   "at_recommended": {
+    "threshold": 0.36,
+    "accuracy": 0.5463406380425977,
+    "precision": 0.46948320527539816,
+    "recall": 0.7955441099443793,
+    "flagged_share": 0.6966785278464268
+   },
+   "fit_seconds": 0.2
   },
   "logistic_regression": {
    "auc": 0.6779892975703095,
@@ -90,6 +97,13 @@
     "precision": 0.5412034061269914,
     "recall": 0.635279225800015,
     "flagged_share": 0.4826055969728355
+   },
+   "at_recommended": {
+    "threshold": 0.36,
+    "accuracy": 0.5953192776644073,
+    "precision": 0.5052646538787896,
+    "recall": 0.753735065971616,
+    "flagged_share": 0.6133212670611278
    },
    "fit_seconds": 4.4
   },
@@ -112,7 +126,14 @@
     "recall": 0.6516910682662809,
     "flagged_share": 0.5008357517150855
    },
-   "fit_seconds": 5.0
+   "at_recommended": {
+    "threshold": 0.36,
+    "accuracy": 0.6047073843534974,
+    "precision": 0.5136580385987086,
+    "recall": 0.7247462150500087,
+    "flagged_share": 0.5800962909031245
+   },
+   "fit_seconds": 5.1
   },
   "gradient_boosting": {
    "auc": 0.6860267392575679,
@@ -133,10 +154,17 @@
     "recall": 0.6254021899084629,
     "flagged_share": 0.4670852261656942
    },
-   "fit_seconds": 5.5
+   "at_recommended": {
+    "threshold": 0.36,
+    "accuracy": 0.6036383399817468,
+    "precision": 0.512253713955288,
+    "recall": 0.7512471004913576,
+    "flagged_share": 0.602956407600726
+   },
+   "fit_seconds": 6.2
   }
  },
  "random_seed": 42,
  "scikit_learn_version": "1.9.1",
- "run_seconds": 31
+ "run_seconds": 44
 }
