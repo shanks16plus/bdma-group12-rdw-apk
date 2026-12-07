@@ -17,7 +17,5 @@ venv/
 .DS_Store
 
 #project reports
-*.docx
-*.pptx
 *Work division.docx.pdf
 *project.pdf
